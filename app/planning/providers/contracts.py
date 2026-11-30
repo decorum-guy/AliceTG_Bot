@@ -203,8 +203,8 @@ class ExternalCalendarEvent:
     # Provider-internal resource identity used for verification and typed writes.
     # It is never copied into CalendarEvent.source_ref or API envelopes.
     resource_ref: str | None = None
-    provider_etag: str | None = None
-    write_safe: bool = False
+    provider_etag: str | None = None  # Strong tag retained for a safely editable shape.
+    write_safe: bool = False  # Strict legacy shape also eligible for deletion.
 
 
 @dataclass(frozen=True)

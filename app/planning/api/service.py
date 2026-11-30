@@ -655,6 +655,7 @@ class PlanningApiService:
             cache,
             event_id=event_id,
             expected_version=expected_version,
+            editing=True,
         )
         draft = self._provider_event_draft(self._merge_provider_event_payload(current, payload))
         replay = self._claim_provider_idempotency(auth=auth, key=key, request_hash=request_hash)
@@ -670,6 +671,7 @@ class PlanningApiService:
                 str(metadata["provider_event_id"]),
                 etag=str(metadata["provider_etag"]),
                 draft=draft,
+                changed_fields=frozenset(payload),
             )
             if not isinstance(result, ICloudEventWriteResult):
                 raise RuntimeError("provider returned an invalid event write result")
@@ -1006,6 +1008,7 @@ class PlanningApiService:
         *,
         event_id: str,
         expected_version: int,
+        editing: bool = False,
     ) -> tuple[Any, dict[str, Any]]:
         current = self.event_service.get(event_id)
         if current.version != expected_version:
@@ -1038,7 +1041,7 @@ class PlanningApiService:
                 status=404,
             )
         if (
-            int(metadata.get("write_safe") or 0) != 1
+            (not editing and int(metadata.get("write_safe") or 0) != 1)
             or str(metadata.get("recurrence_instance_key")) != "base"
             or not metadata.get("provider_etag")
         ):
@@ -1135,26 +1138,27 @@ class PlanningApiService:
         if self.provider_cache is None or event.provider_id is None or event.provider_calendar_id is None:
             return {"canEdit": False, "canDelete": False, "providerKind": "icloud", "writeState": "read_only"}
         metadata = self.provider_cache.event_write_metadata(event.id)
-        can_write = bool(
+        has_write_access = bool(
             active
             and self.icloud_writes_enabled
             and self._provider_can_attempt()
             and metadata is not None
-            and int(metadata.get("write_safe") or 0) == 1
             and str(metadata.get("recurrence_instance_key")) == "base"
             and bool(metadata.get("provider_etag"))
             and metadata.get("can_write") not in {False, 0}
             and int(metadata.get("calendar_enabled") or 0) == 1
         )
+        can_edit = has_write_access
+        can_delete = can_edit and int(metadata.get("write_safe") or 0) == 1
         if metadata is None or metadata.get("can_write") in {False, 0}:
             write_state = "read_only"
-        elif can_write:
+        elif can_edit:
             write_state = "writable" if metadata.get("can_write") in {True, 1} else "candidate"
         else:
             write_state = "unavailable"
         return {
-            "canEdit": can_write,
-            "canDelete": can_write,
+            "canEdit": can_edit,
+            "canDelete": can_delete,
             "providerKind": "icloud",
             "writeState": write_state,
         }

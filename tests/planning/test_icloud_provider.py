@@ -6,6 +6,7 @@ import ssl
 import tempfile
 import re
 import unittest
+from icalendar import Calendar
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1443,9 +1444,8 @@ class WriteFixtureCalDavTransport(FixtureCalDavTransport):
             self.resources[collection_ref + resource_name] = (body, '"created"')
         return CalDavWriteResponse(status)
 
-    async def update_event(self, collection_ref: str, resource_ref: str, uid: str,
-                           draft: ICloudEventDraft, etag: str) -> CalDavWriteResponse:
-        body = _event_body(uid, draft)
+    async def update_event(self, collection_ref: str, resource_ref: str,
+                           body: bytes, etag: str) -> CalDavWriteResponse:
         self.write_calls.append(("PUT_MATCH", resource_ref, etag, body))
         status = self.next_status or 204
         self.next_status = None
@@ -1513,13 +1513,119 @@ class ICloudWriteFoundationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.event.resource_ref.endswith(".ics"))
         self.assertEqual([call[0] for call in self.transport.write_calls], ["PUT_NEW", "GET"])
         updated = await self.provider.update_event(result.event.provider_event_id, etag=result.etag,
-                                                   draft=self.draft)
+                                                   draft=self.draft, changed_fields=frozenset({"title"}))
         self.assertEqual(updated.etag, '"updated"')
         self.assertEqual([call[0] for call in self.transport.write_calls[-3:]], ["GET", "PUT_MATCH", "GET"])
         self.assertEqual(self.transport.write_calls[-2][2], '"created"')
         await self.provider.delete_event(updated.event.provider_event_id, etag=updated.etag)
         self.assertEqual([call[0] for call in self.transport.write_calls[-3:]], ["GET", "DELETE_MATCH", "GET"])
         self.assertEqual(self.transport.write_calls[-2][2], '"updated"')
+
+    async def test_title_patch_preserves_original_representation_and_verifies_independent_readback(self) -> None:
+        from dataclasses import replace
+
+        calendar = self.calendars[0]
+        ref = calendar.fetch_ref + "preserve.ics"
+        for dates, changes in [
+            ("DTSTART;VALUE=DATE:20260817\r\nDTEND;VALUE=DATE:20260819", {
+                "all_day": True, "start_at_utc": None, "end_at_utc": None,
+                "start_date": "2026-08-17", "end_date_exclusive": "2026-08-19",
+            }),
+            ("DTSTART:20260817T070043Z\r\nDTEND:20260817T080044Z", {}),
+            ("DTSTART;TZID=Europe/Moscow;X-START=kept:20260817T100043\r\nDURATION:PT1H", {}),
+            ("DTSTART:20260817T100043\r\nDTEND:20260817T110044", {}),
+        ]:
+            with self.subTest(dates=dates):
+                raw = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Fixture//EN\r\n"
+                       "X-CUSTOM-CALENDAR:keep\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Moscow\r\n"
+                       "BEGIN:STANDARD\r\nDTSTART:20141026T020000\r\nTZOFFSETFROM:+0400\r\n"
+                       "TZOFFSETTO:+0300\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+                       "BEGIN:VEVENT\r\nUID:fixture-preserve\r\nDTSTAMP:20260801T100000Z\r\n"
+                       "LAST-MODIFIED:20260801T100001Z\r\nSEQUENCE:7\r\n" + dates +
+                       "\r\nSUMMARY;LANGUAGE=en:Old\r\nLOCATION;X-APPLE-RADIUS=10:Original\r\n"
+                       "X-APPLE-CUSTOM;X-ORIGIN=source:untouched\r\nTRANSP:OPAQUE\r\n"
+                       "DESCRIPTION;LANGUAGE=en:" + "x" * 4500 +
+                       "\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=START:-PT15M\r\n"
+                       "DESCRIPTION:Alarm\r\nX-APPLE-DEFAULT-ALARM:TRUE\r\n"
+                       "END:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").encode()
+                original_provider_event = self.provider._normalize_calendar_payload(
+                    calendar, raw, WINDOW, resource_ref=ref, remaining_limit=2, etag='"prior"',
+                )[0]
+                self.assertEqual(original_provider_event.provider_etag, '"prior"')
+                self.assertFalse(original_provider_event.write_safe)
+                await self.provider.prepare_write_state(calendar_id=calendar.provider_calendar_id,
+                                                       event=original_provider_event)
+                self.transport.resources[ref] = (raw, '"prior"')
+                # Independent server readback: change only the summary in the hand-authored input.
+                expected = raw.replace(b"SUMMARY;LANGUAGE=en:Old", b"SUMMARY;LANGUAGE=en:New")
+                update = self.transport.update_event
+
+                async def put_with_independent_readback(*args):
+                    result = await update(*args)
+                    self.transport.resources[ref] = (expected, '"independent"')
+                    return result
+
+                self.transport.update_event = put_with_independent_readback
+                try:
+                    result = await self.provider.update_event(
+                        original_provider_event.provider_event_id, etag='"prior"',
+                        draft=replace(self.draft, title="New", **changes),
+                        changed_fields=frozenset({"title"}),
+                    )
+                finally:
+                    self.transport.update_event = update
+                sent = self.transport.write_calls[-2][3]
+                self.assertEqual(result.etag, '"independent"')
+                self.assertEqual(result.event.title, "New")
+                self.assertEqual(result.event.provider_etag, '"independent"')
+                self.assertFalse(result.event.write_safe)
+                before = Calendar.from_ical(raw).walk("VEVENT")[0]
+                after = Calendar.from_ical(sent).walk("VEVENT")[0]
+                self.assertEqual(after["SUMMARY"], "New")
+                self.assertEqual(after["SUMMARY"].params, before["SUMMARY"].params)
+                self.assertNotEqual(after["DTSTAMP"].dt, before["DTSTAMP"].dt)
+                self.assertNotEqual(after["LAST-MODIFIED"].dt, before["LAST-MODIFIED"].dt)
+                for key in set(before.keys()) - {"SUMMARY", "DTSTAMP", "LAST-MODIFIED"}:
+                    self.assertEqual(after[key].to_ical(), before[key].to_ical(), key)
+                    self.assertEqual(after[key].params, before[key].params, key)
+                self.assertEqual(after.subcomponents[0].to_ical(), before.subcomponents[0].to_ical())
+
+    async def test_get_rejects_new_or_missing_etag_before_put(self) -> None:
+        created = await self.provider.create_event(self.calendars[0].provider_calendar_id, self.draft)
+        ref = created.event.resource_ref
+        original, _ = self.transport.resources[ref]
+        for etag in ('"phone"', None, 'W/"created"'):
+            with self.subTest(etag=etag):
+                self.transport.readback_override = CalDavWriteResponse(200, etag, original)
+                with self.assertRaises(ProviderFetchError) as conflict:
+                    await self.provider.update_event(created.event.provider_event_id, etag=created.etag,
+                                                     draft=self.draft, changed_fields=frozenset({"title"}))
+                self.assertEqual(conflict.exception.code, ProviderFailureCode.ETAG_CONFLICT.value)
+                self.assertEqual(self.transport.write_calls[-1][0], "GET")
+
+    async def test_successful_put_requires_matching_readback(self) -> None:
+        update = self.transport.update_event
+        for body in (b"corrupt", None):
+            created = await self.provider.create_event(self.calendars[0].provider_calendar_id, self.draft)
+            original, _ = self.transport.resources[created.event.resource_ref]
+
+            async def put_then_return_other_state(*args):
+                result = await update(*args)
+                self.transport.readback_override = CalDavWriteResponse(
+                    200, '"readback"', body if body is not None else original.replace(b"SUMMARY:", b"X-LOST-SUMMARY:"),
+                )
+                return result
+
+            self.transport.update_event = put_then_return_other_state
+            try:
+                with self.assertRaises(ProviderFetchError) as uncertain:
+                    await self.provider.update_event(created.event.provider_event_id, etag=created.etag,
+                                                     draft=self.draft, changed_fields=frozenset({"title"}))
+                self.assertEqual(uncertain.exception.code, ProviderFailureCode.READBACK_UNCERTAIN.value)
+                self.assertEqual([call[0] for call in self.transport.write_calls[-3:]], ["GET", "PUT_MATCH", "GET"])
+            finally:
+                self.transport.update_event = update
+                self.transport.readback_override = None
 
     async def test_all_day_create_and_bounded_payload(self) -> None:
         draft = ICloudEventDraft(title="All day", all_day=True, timezone="Europe/Moscow",
@@ -1546,12 +1652,12 @@ class ICloudWriteFoundationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unsupported.exception.code, ProviderFailureCode.EVENT_WRITE_UNSUPPORTED.value)
         simple = next(item for item in events if item.write_safe)
         with self.assertRaises(ProviderFetchError) as stale:
-            await self.provider.update_event(simple.provider_event_id, etag='"stale"', draft=self.draft)
+            await self.provider.update_event(simple.provider_event_id, etag='"stale"', draft=self.draft, changed_fields=frozenset({"title"}))
         self.assertEqual(stale.exception.code, ProviderFailureCode.ETAG_CONFLICT.value)
         self.transport.next_status = 412
         with self.assertRaises(ProviderFetchError) as update_conflict:
             await self.provider.update_event(simple.provider_event_id, etag=simple.provider_etag,
-                                             draft=self.draft)
+                                             draft=self.draft, changed_fields=frozenset({"title"}))
         self.assertEqual(update_conflict.exception.code, ProviderFailureCode.ETAG_CONFLICT.value)
         self.transport.next_status = 412
         with self.assertRaises(ProviderFetchError) as provider_conflict:
@@ -1573,11 +1679,11 @@ class ICloudWriteFoundationTests(unittest.IsolatedAsyncioTestCase):
         ref = created.event.resource_ref
         assert ref is not None
         original, etag = self.transport.resources[ref]
-        self.transport.resources[ref] = (original.replace(b"END:VEVENT", b"STATUS:TENTATIVE\r\nEND:VEVENT"), etag)
+        self.transport.resources[ref] = (original.replace(b"END:VEVENT", b"ATTENDEE:mailto:test@example.invalid\r\nEND:VEVENT"), etag)
         # The create readback can still report the created event, while a
         # subsequent full-representation update refuses to discard the extra field.
         with self.assertRaises(ProviderFetchError) as unsupported:
-            await self.provider.update_event(created.event.provider_event_id, etag=created.etag, draft=self.draft)
+            await self.provider.update_event(created.event.provider_event_id, etag=created.etag, draft=self.draft, changed_fields=frozenset({"title"}))
         self.assertEqual(unsupported.exception.code, ProviderFailureCode.EVENT_WRITE_UNSUPPORTED.value)
 
     async def test_write_failure_categories_and_uncertain_readback(self) -> None:
@@ -1668,7 +1774,7 @@ class ICloudWriteTransportTests(unittest.IsolatedAsyncioTestCase):
         draft = ICloudEventDraft(title="Synthetic", all_day=True, timezone="Europe/Moscow",
                                  start_date="2026-08-18", end_date_exclusive="2026-08-19")
         await transport.create_event(collection, "a" * 32 + ".ics", "uid-synthetic", draft)
-        await transport.update_event(collection, resource, "uid-synthetic", draft, '"etag"')
+        await transport.update_event(collection, resource, _event_body("uid-synthetic", draft), '"etag"')
         await transport.delete_event(collection, resource, '"etag"')
         await transport.get_event(collection, resource)
         await transport.create_calendar(home, "b" * 32, "Synthetic", None)
@@ -1684,7 +1790,7 @@ class ICloudWriteTransportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProviderFetchError):
             await transport.create_event(collection, "../../private", "uid-synthetic", draft)
         with self.assertRaises(ProviderFetchError):
-            await transport.update_event(collection, "https://evil.invalid/event.ics", "uid-synthetic", draft, '"etag"')
+            await transport.update_event(collection, "https://evil.invalid/event.ics", _event_body("uid-synthetic", draft), '"etag"')
         with self.assertRaises(ProviderFetchError):
             await transport.delete_event(collection, collection + "encoded%2Fpath.ics", '"etag"')
 

@@ -690,7 +690,7 @@ class ProviderCalendarCache:
         identity_key = event.provider_event_id
         cached = connection.execute(
             """
-            SELECT canonical_event_id FROM provider_event_cache
+            SELECT canonical_event_id, provider_etag FROM provider_event_cache
             WHERE source_id = ? AND identity_key = ?
             """,
             (self.source_id, identity_key),
@@ -731,7 +731,8 @@ class ProviderCalendarCache:
                 ),
             )
         else:
-            changed = any(
+            # Hidden resource changes (for example an alarm) also invalidate open editors.
+            changed = (cached is not None and cached["provider_etag"] != event.provider_etag) or any(
                 existing[field] != value
                 for field, value in {
                     "title": event.title,

@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from aiohttp import web
+from xml.sax.saxutils import escape
+from xml.etree import ElementTree as ET
 from aiohttp.test_utils import TestClient, TestServer
 
 from app.planning.api.auth import AuthenticatedPlanningContext
@@ -352,6 +354,70 @@ class PlanningICloudProviderApiSlice2Tests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(etag_conflict.status, 409)
         self.assertEqual((await etag_conflict.json())["error"]["code"], "provider_etag_conflict")
+
+    async def test_alarm_edit_survives_multiget_and_hidden_revision_invalidates_editor(self) -> None:
+        calendar_id, _ = self._calendar_ids()
+        created, _ = await self._create_event(key="create-alarm-fixture", calendar_id=calendar_id)
+        event = (await created.json())["object"]
+        event_id = event["id"]
+        ref = next(iter(self.transport.resources))
+        raw, _ = self.transport.resources[ref]
+        raw = raw.replace(b"END:VEVENT", b"BEGIN:VALARM\r\nACTION:DISPLAY\r\n"
+                          b"DESCRIPTION:Alarm\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT")
+        self.transport.resources[ref] = (raw, '"phone-added-alarm"')
+        base_report = self.transport.report
+
+        async def report(url, *, body, depth):
+            if b"calendar-multiget" in body and ref.rsplit("/", 1)[1].encode() in body:
+                ics, etag = self.transport.resources[ref]
+                payload = ('<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                        f'<d:response><d:href>{ref}</d:href><d:propstat><d:prop>'
+                        f'<d:getetag>{etag}</d:getetag><c:calendar-data>{escape(ics.decode())}</c:calendar-data>'
+                        '</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>'
+                        '</d:response></d:multistatus>')
+                root = ET.fromstring(payload)
+                for other in ET.fromstring(body).findall("{DAV:}href"):
+                    if other.text != ref and not ref.endswith(other.text or "//"):
+                        entry = ET.SubElement(root, "{DAV:}response")
+                        ET.SubElement(entry, "{DAV:}href").text = other.text
+                        ET.SubElement(entry, "{DAV:}status").text = "HTTP/1.1 404 Not Found"
+                return ET.tostring(root)
+            return await base_report(url, body=body, depth=depth)
+
+        # Listing the report at the real provider boundary exercises XML parsing
+        # and cache reconciliation with an unchanged panel-facing projection.
+        self.transport.report = report
+        calendar = next(item for item in await self.provider.list_calendars()
+                        if item.provider_calendar_id == calendar_id)
+        verification = await self.provider.verify_resources(calendar, [ref], WINDOW)
+        self.assertEqual(verification[0].events[0].provider_etag, '"phone-added-alarm"')
+        sync = await self.cache.refresh(WINDOW)
+        self.assertEqual(sync.status, "current")
+        self.assertIsNone(sync.error_code)
+        refreshed = await self._request("GET", f"{PLANNING_PREFIX}/events/{event_id}")
+        state = await refreshed.json()
+        self.assertEqual(state["object"]["version"], 2)
+        self.assertTrue(state["mutationCapabilities"]["canEdit"])
+        self.assertFalse(state["mutationCapabilities"]["canDelete"])
+        stale = await self._request(
+            "PATCH", f"{PLANNING_PREFIX}/provider-events/{event_id}",
+            headers={"Idempotency-Key": "before-phone-alarm", "If-Match": "1"},
+            json_body={"title": "Stale"},
+        )
+        self.assertEqual(stale.status, 409)
+        deleted = await self._request(
+            "DELETE", f"{PLANNING_PREFIX}/provider-events/{event_id}",
+            headers={"Idempotency-Key": "delete-still-disabled", "If-Match": "2"},
+        )
+        self.assertEqual(deleted.status, 409)
+        updated = await self._request(
+            "PATCH", f"{PLANNING_PREFIX}/provider-events/{event_id}",
+            headers={"Idempotency-Key": "change-alarm-event", "If-Match": "2"},
+            json_body={"title": "Updated title only"},
+        )
+        self.assertEqual(updated.status, 200, await updated.text())
+        self.assertIn(b"TRIGGER:-PT15M", self.transport.write_calls[-2][3])
+        self.assertEqual(self.transport.write_calls[-2][2], '"phone-added-alarm"')
 
     async def test_provider_event_delete_tombstones_immediately_and_old_route_stays_local_only(self) -> None:
         calendar_id, _ = self._calendar_ids()
