@@ -424,3 +424,39 @@ proxy, or generic provider endpoint. The trusted routes above are server-side
 Panel Agent API contracts only; Panel Agent and Dashboard implementation is a
 later slice. Production remains write-disabled unless the independent gate is
 explicitly reviewed and enabled outside this task.
+
+## Editing existing iCloud events
+
+The editor sends a sparse PATCH and the canonical Planning version. Before an
+update, the provider reads the original ICS from its trusted resource reference,
+checks the UID and strong ETag, and updates only the specified fields on the
+existing VEVENT. The server sends that ETag in CalDAV `If-Match`. A changed
+resource ETag also advances the Planning version on refresh, including when
+only an alarm or other non-projected field changed. Weak, absent or malformed
+ETags do not enable writes. Both calendar queries and multiget keep the strong
+tag for supported resources.
+
+One non-recurring VEVENT may include VALARM, VTIMEZONE and extra properties,
+including Apple X-properties. An edit preserves untouched properties,
+parameters and subcomponents. Managed text fields are projected into Planning
+with size limits, while an untouched source notes or location property keeps
+its full length. A title edit preserves the date representation, including
+floating time, UTC, TZID, DATE and DURATION. When the actual interval is
+edited an implicit end or DURATION can become an explicit DTEND. DTSTAMP and
+an existing LAST-MODIFIED are set to the edit time in UTC. SEQUENCE stays
+intact, since this path excludes invitations and recurring resources.
+
+After PUT, an independent GET must return a strong tag and the expected
+calendar contents. Comparison ignores line folding, ordering and the two
+server-normalizable modification timestamps. A failed or divergent readback
+returns an uncertain result. The persisted idempotency result prevents the same
+request from sending another PUT. The original expected tag is never refreshed
+automatically to retry a failed mutation.
+
+The edit capability requires a strong tag from an eligible resource. The legacy
+`write_safe` flag still gates deletion, so new edit eligibility does not widen
+deletion. Read-only calendars, events with attendees or an organizer, repeats
+including overrides, and resources with multiple events stay excluded. No
+schema migration is required. Publish the panel's sparse editor before putting
+the expanded provider write path into service, so installed forms do not send
+untouched fields from the older editor.

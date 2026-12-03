@@ -38,7 +38,7 @@ _DAV = "DAV:"
 _CALDAV = "urn:ietf:params:xml:ns:caldav"
 _MAX_RESOURCE_VERIFICATIONS = 512
 _COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6,8}$")
-_ETAG_RE = re.compile(r'^(?:W/)?"[\x21\x23-\x7e]{1,200}"$')
+_ETAG_RE = re.compile(r'^"[\x21\x23-\x7e]{1,200}"$')
 _SEGMENT_RE = re.compile(r"^[0-9a-f]{32}(?:\.ics)?$")
 
 
@@ -108,9 +108,8 @@ class AiohttpCalDavTransport:
                                          headers={"Content-Type": "text/calendar; charset=utf-8", "If-None-Match": "*"})
 
     async def update_event(self, collection_ref: str, resource_ref: str,
-                           uid: str, draft: ICloudEventDraft, etag: str) -> CalDavWriteResponse:
-        draft.validate()
-        return await self._write_request("PUT", _event_child_ref(collection_ref, resource_ref), body=_event_body(uid, draft),
+                           body: bytes, etag: str) -> CalDavWriteResponse:
+        return await self._write_request("PUT", _event_child_ref(collection_ref, resource_ref), body=body,
                                          headers={"Content-Type": "text/calendar; charset=utf-8", "If-Match": _required_etag(etag)})
 
     async def delete_event(self, collection_ref: str, resource_ref: str, etag: str) -> CalDavWriteResponse:
@@ -377,8 +376,8 @@ class ICloudEventWriteResult:
 class ICloudWriteTransport(ReadOnlyCalDavTransport, Protocol):
     async def create_event(self, collection_ref: str, resource_name: str, uid: str,
                            draft: ICloudEventDraft) -> CalDavWriteResponse: ...
-    async def update_event(self, collection_ref: str, resource_ref: str, uid: str,
-                           draft: ICloudEventDraft, etag: str) -> CalDavWriteResponse: ...
+    async def update_event(self, collection_ref: str, resource_ref: str,
+                           body: bytes, etag: str) -> CalDavWriteResponse: ...
     async def delete_event(self, collection_ref: str, resource_ref: str, etag: str) -> CalDavWriteResponse: ...
     async def get_event(self, collection_ref: str, resource_ref: str) -> CalDavWriteResponse: ...
     async def create_calendar(self, home_ref: str, segment: str, display_name: str,
@@ -549,6 +548,7 @@ class ICloudCalDavProvider(ExternalCalendarProvider):
                 window,
                 resource_ref=resource.href,
                 remaining_limit=self.max_events_per_calendar - total_events,
+                etag=resource.etag,
             )
             total_events += len(events)
             results.append(ExternalResourceVerification(resource_ref, "present", tuple(events)))
@@ -574,7 +574,8 @@ class ICloudCalDavProvider(ExternalCalendarProvider):
                 max_events=remaining_limit,
             )
             occurrences = recurring_ical_events.of(calendar_data).between(window.start, window.end)
-            write_safe = _simple_event_resource(calendar_data) and _valid_etag(etag)
+            edit_safe = _editable_event_resource(calendar_data) and _valid_etag(etag)
+            write_safe = edit_safe and _simple_event_resource(calendar_data)
             results: list[ExternalCalendarEvent] = []
             for component in occurrences:
                 if len(results) >= remaining_limit:
@@ -587,7 +588,7 @@ class ICloudCalDavProvider(ExternalCalendarProvider):
                         calendar_data,
                         component,
                         resource_ref=resource_ref,
-                        etag=etag if write_safe else None,
+                        etag=etag if edit_safe else None,
                         write_safe=write_safe,
                     )
                 )
@@ -738,7 +739,8 @@ class ICloudCalDavProvider(ExternalCalendarProvider):
             end_property = _component_property(component, "DTEND")
             end_value = getattr(end_property, "dt", None) if end_property is not None else None
             if end_value is None:
-                end_value = start_value + timedelta(days=1)
+                duration = _component_value(component, "DURATION")
+                end_value = start_value + (duration if isinstance(duration, timedelta) else timedelta(days=1))
             if not isinstance(end_value, date) or isinstance(end_value, datetime):
                 raise ProviderPayloadError("provider_all_day_end_invalid")
             return ExternalCalendarEvent(
@@ -811,13 +813,13 @@ class ICloudCalDavProvider(ExternalCalendarProvider):
         if calendar.can_write is False:
             raise ProviderFetchError(ProviderFailureCode.WRITE_FORBIDDEN)
 
-    def _existing_event(self, event_id: str) -> tuple[ExternalCalendar, ExternalCalendarEvent]:
+    def _existing_event(self, event_id: str, *, editing: bool = False) -> tuple[ExternalCalendar, ExternalCalendarEvent]:
         event = self._write_events.get(event_id)
         if event is None:
             raise ProviderFetchError(ProviderFailureCode.NOT_FOUND)
         calendar = self._discovered_calendar(event.provider_calendar_id)
         self._require_writable(calendar)
-        if not event.write_safe or not event.resource_ref or not event.provider_etag:
+        if (not editing and not event.write_safe) or not event.resource_ref or not _valid_etag(event.provider_etag):
             raise ProviderFetchError(ProviderFailureCode.EVENT_WRITE_UNSUPPORTED)
         _event_child_ref(calendar.fetch_ref, event.resource_ref)
         return calendar, event
@@ -834,19 +836,23 @@ class ICloudCalDavProvider(ExternalCalendarProvider):
         resource_ref = _child_ref(calendar.fetch_ref, name)
         return await self._readback_event(calendar, resource_ref, uid)
 
-    async def update_event(self, event_id: str, *, etag: str, draft: ICloudEventDraft) -> ICloudEventWriteResult:
-        calendar, event = self._existing_event(event_id)
+    async def update_event(
+        self, event_id: str, *, etag: str, draft: ICloudEventDraft, changed_fields: frozenset[str],
+    ) -> ICloudEventWriteResult:
+        calendar, event = self._existing_event(event_id, editing=True)
         draft.validate()
         _required_etag(etag)
         if etag != event.provider_etag:
             raise ProviderFetchError(ProviderFailureCode.ETAG_CONFLICT)
         assert event.resource_ref is not None
-        uid = await self._current_simple_uid(calendar, event)
+        source, component, uid = await self._current_event(calendar, event, editing=True)
+        _apply_event_patch(component, draft, changed_fields)
+        expected = _component_signature(source)
         response = await self._write_transport().update_event(
-            calendar.fetch_ref, event.resource_ref, uid, draft, etag
+            calendar.fetch_ref, event.resource_ref, source.to_ical(), etag
         )
         _require_write_status(response.status, {200, 204})
-        return await self._readback_event(calendar, event.resource_ref, uid)
+        return await self._readback_event(calendar, event.resource_ref, uid, expected=expected)
 
     async def delete_event(self, event_id: str, *, etag: str) -> None:
         calendar, event = self._existing_event(event_id)
@@ -854,7 +860,7 @@ class ICloudCalDavProvider(ExternalCalendarProvider):
         if etag != event.provider_etag:
             raise ProviderFetchError(ProviderFailureCode.ETAG_CONFLICT)
         assert event.resource_ref is not None
-        await self._current_simple_uid(calendar, event)
+        await self._current_event(calendar, event)
         transport = self._write_transport()
         response = await transport.delete_event(calendar.fetch_ref, event.resource_ref, etag)
         _require_write_status(response.status, {200, 204})
@@ -866,33 +872,46 @@ class ICloudCalDavProvider(ExternalCalendarProvider):
             raise ProviderFetchError(ProviderFailureCode.READBACK_UNCERTAIN)
         self._write_events.pop(event_id, None)
 
-    async def _current_simple_uid(self, calendar: ExternalCalendar, event: ExternalCalendarEvent) -> str:
+    async def _current_event(
+        self, calendar: ExternalCalendar, event: ExternalCalendarEvent, *, editing: bool = False,
+    ) -> tuple[Calendar, Event, str]:
         assert event.resource_ref is not None
         response = await self._write_transport().get_event(calendar.fetch_ref, event.resource_ref)
         _require_read_status(response.status)
         if not _valid_etag(response.etag) or response.etag != event.provider_etag:
             raise ProviderFetchError(ProviderFailureCode.ETAG_CONFLICT)
-        source = _simple_calendar(response.body)
-        component = next(item for item in source.subcomponents if _local_component_name(item) == "VEVENT")
+        source = _single_event_calendar(response.body)
+        supported = _editable_event_resource(source) if editing else _simple_event_resource(source)
+        if not supported:
+            raise ProviderFetchError(ProviderFailureCode.EVENT_WRITE_UNSUPPORTED)
+        component = _calendar_event(source)
         uid = str(_component_value(component, "UID") or "").strip()
         if not uid or _opaque("event", f"{calendar.provider_calendar_id}|{uid}|base") != event.provider_event_id:
             raise ProviderPayloadError(ProviderFailureCode.PAYLOAD_INVALID)
-        return uid
+        return source, component, uid
 
-    async def _readback_event(self, calendar: ExternalCalendar, resource_ref: str,
-                              uid: str) -> ICloudEventWriteResult:
+    async def _readback_event(
+        self, calendar: ExternalCalendar, resource_ref: str, uid: str, *, expected: tuple | None = None,
+    ) -> ICloudEventWriteResult:
         try:
             response = await self._write_transport().get_event(calendar.fetch_ref, resource_ref)
+            if response.status != 200 or not _valid_etag(response.etag):
+                raise ProviderFetchError(ProviderFailureCode.READBACK_UNCERTAIN)
+            source = _single_event_calendar(response.body)
+            component = _calendar_event(source)
+            if str(_component_value(component, "UID") or "").strip() != uid:
+                raise ProviderPayloadError(ProviderFailureCode.PAYLOAD_INVALID)
+            if expected is not None and _component_signature(source) != expected:
+                raise ProviderFetchError(ProviderFailureCode.READBACK_UNCERTAIN)
+            event = self._normalize_event(
+                calendar, source, component, resource_ref=resource_ref,
+                etag=response.etag if _editable_event_resource(source) else None,
+                write_safe=_simple_event_resource(source),
+            )
         except ProviderAdapterError as exc:
+            if expected is None and isinstance(exc, ProviderPayloadError):
+                raise
             raise ProviderFetchError(ProviderFailureCode.READBACK_UNCERTAIN) from exc
-        if response.status != 200 or not _valid_etag(response.etag):
-            raise ProviderFetchError(ProviderFailureCode.READBACK_UNCERTAIN)
-        source = _single_event_calendar(response.body)
-        component = next(item for item in source.subcomponents if _local_component_name(item) == "VEVENT")
-        if str(_component_value(component, "UID") or "").strip() != uid:
-            raise ProviderPayloadError(ProviderFailureCode.PAYLOAD_INVALID)
-        event = self._normalize_event(calendar, source, component, resource_ref=resource_ref,
-                                      etag=response.etag, write_safe=_simple_event_resource(source))
         self._write_events[event.provider_event_id] = event
         return ICloudEventWriteResult(event, _required_etag(response.etag))
 
@@ -1146,8 +1165,9 @@ def _optional_private_text(value: object, max_length: int) -> str | None:
     if value is None:
         return None
     result = str(value)
+    # Planning projects bounded text. Sparse edits retain the full source property.
     if len(result) > max_length:
-        raise ProviderPayloadError("provider_private_field_too_large")
+        return result[:max_length - 1] + "…"
     return result or None
 
 
@@ -1353,21 +1373,104 @@ def _collection_privileges(response: ET.Element) -> tuple[bool | None, bool | No
     return None, None
 
 
-def _simple_event_resource(source: Calendar) -> bool:
-    components = list(source.subcomponents)
+def _calendar_event(source: Calendar) -> Event:
+    return next(item for item in source.subcomponents if _local_component_name(item) == "VEVENT")
+
+
+def _editable_event_resource(source: Calendar) -> bool:
+    components = source.subcomponents
     events = [item for item in components if _local_component_name(item) == "VEVENT"]
     if len(events) != 1 or any(_local_component_name(item) not in {"VEVENT", "VTIMEZONE"}
                                for item in components):
         return False
     event = events[0]
-    if not _component_value(event, "UID"):
+    if not _component_value(event, "UID") or isinstance(event.get("UID"), list):
         return False
-    if getattr(event, "subcomponents", None):
+    if any(_local_component_name(item) != "VALARM" or item.subcomponents
+           for item in event.subcomponents):
         return False
     forbidden = {"RRULE", "RDATE", "EXDATE", "EXRULE", "RECURRENCE-ID", "ATTENDEE",
                  "ORGANIZER", "ATTACH", "URL", "CONFERENCE"}
+    return not forbidden.intersection(event.keys()) and not str(source.get("METHOD", "")).strip()
+
+
+def _simple_event_resource(source: Calendar) -> bool:
+    if not _editable_event_resource(source):
+        return False
+    event = _calendar_event(source)
     allowed = {"UID", "DTSTAMP", "DTSTART", "DTEND", "SUMMARY", "DESCRIPTION", "LOCATION"}
-    return all(key not in forbidden and key in allowed for key in event.keys())
+    return not event.subcomponents and all(key in allowed for key in event.keys())
+
+
+def _component_signature(component) -> tuple:
+    # Ignore ordering/folding and the two server-normalizable modification timestamps.
+    ignored = {"DTSTAMP", "LAST-MODIFIED"} if component.name == "VEVENT" else set()
+    properties = tuple(sorted(
+        str(component.content_line(name, value))
+        for name, value in component.property_items(recursive=False)
+        if name not in ignored
+    ))
+    return properties, tuple(sorted(_component_signature(child) for child in component.subcomponents))
+
+
+def _apply_event_patch(event: Event, draft: ICloudEventDraft, fields: frozenset[str]) -> None:
+    text_fields = {"title": "SUMMARY", "notes": "DESCRIPTION", "location": "LOCATION"}
+    timing_fields = {"all_day", "timezone", "start_at_utc", "end_at_utc", "start_date", "end_date_exclusive"}
+    if not fields or fields - (text_fields.keys() | timing_fields):
+        raise ProviderFetchError(ProviderFailureCode.WRITE_INPUT_INVALID)
+
+    def replace(name, value, *, keep_tzid=True):
+        original = event.pop(name, None)
+        if value is not None:
+            params = dict(getattr(original, "params", {}))
+            if not keep_tzid:
+                params.pop("TZID", None)
+                params.pop("VALUE", None)
+            event.add(name, value, parameters=params)
+
+    for field in fields.intersection(text_fields):
+        replace(text_fields[field], getattr(draft, field))
+
+    if fields.intersection(timing_fields):
+        was_all_day = not isinstance(event.decoded("DTSTART"), datetime)
+        shape_changed = was_all_day != draft.all_day
+        start_field = "start_date" if draft.all_day else "start_at_utc"
+        end_field = "end_date_exclusive" if draft.all_day else "end_at_utc"
+        zone_changed = "timezone" in fields
+        start_changed = start_field in fields or shape_changed or zone_changed
+        end_changed = end_field in fields or shape_changed or zone_changed
+        if start_changed or end_changed:
+            # A duration or implicit end stays intact for metadata-only edits.
+            # When the start/end is edited, use an explicit end to preserve the requested interval.
+            if "DURATION" in event or "DTEND" not in event:
+                event.pop("DURATION", None)
+                end_changed = True
+            original_start = event["DTSTART"]
+
+            def encode(field, original):
+                value = getattr(draft, field)
+                if draft.all_day:
+                    return date.fromisoformat(value)
+                instant = datetime.fromisoformat(value)
+                if zone_changed or shape_changed:
+                    return instant.astimezone(ZoneInfo(draft.timezone))
+                original_date = original.dt
+                if original_date.tzinfo is None:
+                    return instant.astimezone(ZoneInfo(draft.timezone)).replace(tzinfo=None)
+                return instant.astimezone(original_date.tzinfo)
+
+            if start_changed:
+                replace("DTSTART", encode(start_field, original_start), keep_tzid=not (shape_changed or zone_changed))
+            if end_changed:
+                replace("DTEND", encode(end_field, event.get("DTEND", original_start)),
+                        keep_tzid=not (shape_changed or zone_changed))
+
+    # No scheduling participants are supported here. Keep scheduling SEQUENCE;
+    # stamp the modification in UTC and tolerate server normalization on readback.
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    replace("DTSTAMP", now, keep_tzid=False)
+    if "LAST-MODIFIED" in event:
+        replace("LAST-MODIFIED", now, keep_tzid=False)
 
 
 def _single_event_calendar(payload: bytes) -> Calendar:
@@ -1381,13 +1484,6 @@ def _single_event_calendar(payload: bytes) -> Calendar:
     if (sum(_local_component_name(item) == "VEVENT" for item in components) != 1
             or any(_local_component_name(item) not in {"VEVENT", "VTIMEZONE"} for item in components)):
         raise ProviderPayloadError(ProviderFailureCode.PAYLOAD_INVALID)
-    return source
-
-
-def _simple_calendar(payload: bytes) -> Calendar:
-    source = _single_event_calendar(payload)
-    if not _simple_event_resource(source):
-        raise ProviderFetchError(ProviderFailureCode.EVENT_WRITE_UNSUPPORTED)
     return source
 
 
