@@ -37,7 +37,10 @@ jobs:
           bash -n scripts/install-smart-home-panel-tunnel.sh
           git diff --check
       - name: Build isolated service image
-        run: docker build -f deploy/Dockerfile.smart-home-mcp -t smart-home-mcp:ci .
+        run: |
+          chmod -R go-rwx smart_home_mcp
+          docker build -f deploy/Dockerfile.smart-home-mcp -t smart-home-mcp:ci .
+          docker run --rm --network none --entrypoint python smart-home-mcp:ci -c 'import smart_home_mcp.server'
   windows-tunnel-launcher:
     runs-on: windows-latest
     timeout-minutes: 5
