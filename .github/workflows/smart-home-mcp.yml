@@ -1,0 +1,60 @@
+name: Smart Home MCP
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - smart_home_mcp/**
+      - tests/smart_home_mcp/**
+      - requirements-smart-home-mcp*.txt
+      - deploy/*smart-home*
+      - scripts/*smart-home*
+      - plugins/artem-smart-home/**
+      - .github/workflows/smart-home-mcp.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-smart-home-mcp.lock.txt
+      - name: Install isolated gateway dependencies
+        run: python -m pip install -r requirements-smart-home-mcp.lock.txt
+      - name: Test clients, auth, transport and data quality
+        run: python -m unittest discover -s tests/smart_home_mcp -p 'test_*.py' -v
+      - name: Compile gateway and inspect shell syntax
+        run: |
+          python -m compileall -q smart_home_mcp deploy/smart-home-probe.py scripts/build-smart-home-plugin.py
+          bash -n scripts/install-smart-home-panel-tunnel.sh
+          git diff --check
+      - name: Build isolated service image
+        run: |
+          chmod -R go-rwx smart_home_mcp
+          docker build -f deploy/Dockerfile.smart-home-mcp -t smart-home-mcp:ci .
+          docker run --rm --network none --entrypoint python smart-home-mcp:ci -c 'import smart_home_mcp.server'
+  windows-tunnel-launcher:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test hidden task launcher without SSH or task installation
+        run: python -m unittest discover -s tests/smart_home_mcp -p 'test_tunnel_installer.py' -v
+      - name: Parse Windows installer without executing it
+        shell: pwsh
+        run: |
+          $parseErrors = $null
+          $parseTokens = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'scripts/install-smart-home-panel-tunnel.ps1'), [ref]$parseTokens, [ref]$parseErrors) | Out-Null
+          if ($parseErrors.Count -gt 0) { $parseErrors | Format-List; exit 1 }

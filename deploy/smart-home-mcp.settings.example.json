@@ -1,0 +1,37 @@
+{
+  "read_entities": [
+    "switch.kofemashina",
+    "sensor.kofemashina_potrebliaemaia_moshchnost",
+    "sensor.kofemashina_potreblenie_toka",
+    "sensor.kofemashina_tekushchee_napriazhenie"
+  ],
+  "coffee": {
+    "switch": "switch.kofemashina",
+    "power": "sensor.kofemashina_potrebliaemaia_moshchnost",
+    "current": "sensor.kofemashina_potreblenie_toka",
+    "voltage": "sensor.kofemashina_tekushchee_napriazhenie",
+    "threshold_w": 500
+  },
+  "services": {
+    "alice": {
+      "label": "Alice Telegram assistant",
+      "url_env": "SMART_HOME_ALICE_HEALTH_URL",
+      "fields": ["status", "home_assistant", "timing_helpers"]
+    },
+    "samsung-panel": {
+      "label": "Samsung control panel",
+      "url_env": "SMART_HOME_PANEL_HEALTH_URL",
+      "fields": ["ok", "service", "mode", "integrationsConfigured.homeAssistant", "integrationsConfigured.alice"]
+    }
+  },
+  "hosts": {
+    "ha-vps": {
+      "label": "Home Assistant VPS",
+      "target_env": "SMART_HOME_HA_PROBE_TARGET",
+      "key_file": "/etc/smart-home-mcp/ssh/probe_key",
+      "known_hosts_file": "/etc/smart-home-mcp/ssh/known_hosts"
+    }
+  },
+  "enable_actions": false,
+  "actions": {}
+}

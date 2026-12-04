@@ -1,0 +1,12 @@
+# Add to the EXISTING Caddy project's compose files after reviewing its topology.
+# This shares only the gateway socket. HA/bot private endpoints remain private.
+services:
+  caddy:
+    group_add: ["10001"]
+    volumes:
+      - smart-home-mcp-socket:/run/smart-home-mcp:ro
+
+volumes:
+  smart-home-mcp-socket:
+    external: true
+    name: smart-home-mcp-socket
