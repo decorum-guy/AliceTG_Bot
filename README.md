@@ -2,6 +2,16 @@
 
 Telegram assistant for Home Assistant. The bot is named **Алиса** and speaks as a soft home companion.
 
+## Private smart-home plugin
+
+An independent MCP service for ChatGPT/Codex lives in `smart_home_mcp/`.
+It provides Home Assistant state/history/statistics, coffee power comparisons,
+Samsung panel health and restricted Linux host diagnostics. It has its own
+dependencies, container, authentication and optional fixed device actions.
+See [architecture and installation](docs/SMART_HOME_MCP.md) and
+[review handoff](docs/SMART_HOME_MCP_REVIEW.md). Developing this service does not
+install it on the production server or alter the Telegram bot runtime.
+
 ## What This Bot Does
 
 - Telegram bot for Home Assistant smart home control.

@@ -1,0 +1,3 @@
+# Isolated service: do not install these into the Telegram bot environment.
+mcp==1.30.0
+aiohttp==3.13.2

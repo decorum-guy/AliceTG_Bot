@@ -1,0 +1,13 @@
+# Import into existing Caddy config AFTER setting its SMART_HOME_MCP_DOMAIN env.
+# This must be an owner-controlled DNS name with working HTTPS, not an IP literal.
+{$SMART_HOME_MCP_DOMAIN} {
+    @mcp path /mcp
+    handle @mcp {
+        reverse_proxy unix//run/smart-home-mcp/server.sock {
+            header_up -Cookie
+        }
+    }
+    handle {
+        respond 404
+    }
+}

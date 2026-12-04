@@ -1,0 +1,40 @@
+# Standalone Linux VPS project; does not recreate HA or telegram-bot.
+services:
+  smart-home-mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.smart-home-mcp
+    restart: unless-stopped
+    init: true
+    # Reach the existing private HA/bot listeners and optional Samsung reverse tunnel.
+    # The gateway itself serves only a Unix socket in production (no public TCP port).
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 0.5
+    env_file:
+      - ${SMART_HOME_MCP_CONFIG_DIR:-/etc/smart-home-mcp}/runtime.env
+    environment:
+      SMART_HOME_MCP_CONFIG: /etc/smart-home-mcp/settings.json
+      SMART_HOME_MCP_STATE_DIR: /var/lib/smart-home-mcp
+      SMART_HOME_MCP_SOCKET: /run/smart-home-mcp/server.sock
+    volumes:
+      - ${SMART_HOME_MCP_CONFIG_DIR:-/etc/smart-home-mcp}:/etc/smart-home-mcp:ro
+      - mcp-state:/var/lib/smart-home-mcp
+      - mcp-socket:/run/smart-home-mcp
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "3"
+
+volumes:
+  mcp-state:
+    name: smart-home-mcp-state
+  mcp-socket:
+    name: smart-home-mcp-socket
