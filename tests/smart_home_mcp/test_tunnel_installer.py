@@ -47,9 +47,10 @@ Class RecordingShell
         ExpandEnvironmentStrings = "C:\\Windows Fixture\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
     End Function
     Function Run(command, style, wait)
-        WScript.Echo CStr(style)
-        WScript.Echo CStr(wait)
-        WScript.Echo command
+        ' //B suppresses Echo; the recorder uses the explicit cscript stream.
+        WScript.StdOut.WriteLine CStr(style)
+        WScript.StdOut.WriteLine CStr(wait)
+        WScript.StdOut.WriteLine command
         Run = 7
     End Function
 End Class
