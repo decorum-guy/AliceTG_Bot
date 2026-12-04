@@ -76,6 +76,23 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["entities"][0]["entity_id"], "sensor.z")
         self.assertIsNone(second["next_offset"])
 
+    async def test_exact_inventory_never_reads_bulk_or_unlisted_entities(self):
+        self.fake.current = {
+            "sensor.z": state("sensor.z", "1", friendly_name="Кофемашина"),
+            "sensor.a": state("sensor.a", "2", friendly_name="Кофе ток"),
+            "sensor.private": state("sensor.private", "4", friendly_name="Кофе"),
+        }
+        config = GatewayConfig(read_entities=["sensor.z", "sensor.a", "sensor.missing", "sensor.z"])
+        other = Gateway(Runtime(config, "http://ha.internal", "ha", "r" * 32,
+                        state_dir=Path(self.directory.name)), self.fake)
+        self.addAsyncCleanup(other.close)
+        result = await other.inventory("коф", offset=1, limit=1)
+        self.assertEqual(result["total_matches"], 2)
+        self.assertEqual([item["entity_id"] for item in result["entities"]], ["sensor.z"])
+        self.assertCountEqual(self.fake.calls, [
+            ("state", "sensor.z"), ("state", "sensor.a"), ("state", "sensor.missing"),
+        ])
+
     async def test_projection_excludes_upstream_secrets_locations_and_nested_attributes(self):
         self.fake.current["sensor.power"] = state("sensor.power", "1000", friendly_name="Coffee",
             unit_of_measurement="W", token="do-not-return", latitude=55.0, entity_picture="http://private/",
@@ -189,6 +206,16 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             result = await other.host("ha-vps")
         self.assertEqual(result["status"], "not_configured")
         probe.assert_not_called()
+
+    async def test_overview_does_not_probe_coffee_outside_read_scope(self):
+        config = GatewayConfig(read_entities=["sensor.power"])
+        other = Gateway(Runtime(config, "http://ha.internal", "ha", "r" * 32,
+                        state_dir=Path(self.directory.name)), self.fake)
+        self.addAsyncCleanup(other.close)
+        with patch("smart_home_mcp.gateway.probe_services", AsyncMock(return_value=[])):
+            result = await other.overview()
+        self.assertEqual(result["home_assistant"], "not_checked_read_scope")
+        self.assertEqual(self.fake.calls, [])
 
     def test_window_normalizes_offsets_and_rejects_naive_reverse_and_future_times(self):
         self.assertEqual(window("2026-01-01T11:30:00+03:00", "2026-01-01T11:50:00+03:00"), (START, END))

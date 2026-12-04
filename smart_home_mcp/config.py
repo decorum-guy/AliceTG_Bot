@@ -142,13 +142,17 @@ class ActionConfig(ConfigModel):
             if self.expected_state is not None and self.expected_state != target:
                 raise ValueError("Expected state must match the configured on/off action")
             object.__setattr__(self, "expected_state", target)
+        elif self.service in {"media_play", "media_pause"}:
+            target = "playing" if self.service == "media_play" else "paused"
+            if self.expected_state is not None and self.expected_state != target:
+                raise ValueError("Expected state must match the configured playback action")
         return self
 
 
 class GatewayConfig(ConfigModel):
     read_entities: list[str] = Field(default_factory=lambda: [
-        "sensor.*", "binary_sensor.*", "switch.*", "light.*", "fan.*", "climate.*",
-        "media_player.*", "water_heater.*", "input_number.coffee_*", "input_boolean.coffee_*",
+        "switch.kofemashina", "sensor.kofemashina_potrebliaemaia_moshchnost",
+        "sensor.kofemashina_potreblenie_toka", "sensor.kofemashina_tekushchee_napriazhenie",
     ], min_length=1, max_length=200)
     coffee: CoffeeConfig = Field(default_factory=CoffeeConfig)
     services: dict[str, ServiceConfig] = Field(default_factory=dict, max_length=30)

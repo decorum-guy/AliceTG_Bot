@@ -5,7 +5,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from smart_home_mcp.config import ServiceConfig
-from smart_home_mcp.services import probe_service
+from smart_home_mcp.services import probe_service, probe_services
 
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -25,6 +25,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 return web.Response(text='{"status": NaN}', content_type="application/json")
             if request.path == "/infinity":
                 return web.Response(text='{"status": 1e9999}', content_type="application/json")
+            if request.path == "/deep":
+                return web.Response(text='{"status":' + '[' * 12000 + '0' + ']' * 12000 + '}',
+                                    content_type="application/json")
             return web.json_response({"ok": False}, status=503)
 
         app = web.Application()
@@ -69,6 +72,19 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         for path in ("/nan", "/infinity"):
             result = await probe_service("samsung-panel", config, {"SMART_HOME_PANEL_URL": str(self.server.make_url(path))})
             self.assertEqual(result["status"], "invalid_response")
+
+    async def test_nested_invalid_response_does_not_abort_other_health_probes(self):
+        configs = {
+            "broken": ServiceConfig(label="Broken", url_env="SMART_HOME_BROKEN_URL"),
+            "healthy": ServiceConfig(label="Healthy", url_env="SMART_HOME_HEALTHY_URL", fields=["ok"]),
+        }
+        results = await probe_services(configs, {
+            "SMART_HOME_BROKEN_URL": str(self.server.make_url("/deep")),
+            "SMART_HOME_HEALTHY_URL": str(self.server.make_url("/ready")),
+        })
+        self.assertEqual({item["id"]: item["status"] for item in results},
+                         {"broken": "invalid_response", "healthy": "ready"})
+        self.assertEqual(len(self.requests), 2)
 
 
 if __name__ == "__main__":

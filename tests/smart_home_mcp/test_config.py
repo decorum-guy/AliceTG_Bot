@@ -37,11 +37,25 @@ class ConfigTests(unittest.TestCase):
         runtime = Runtime.from_env(self.env)
         self.assertFalse(runtime.config.enable_actions)
         self.assertEqual(runtime.config.actions, {})
-        self.assertTrue(runtime.config.can_read("sensor.coffee_power"))
-        self.assertFalse(runtime.config.can_read("person.owner"))
-        self.assertFalse(runtime.config.can_read("camera.private"))
+        coffee_entities = {
+            "switch.kofemashina", "sensor.kofemashina_potrebliaemaia_moshchnost",
+            "sensor.kofemashina_potreblenie_toka", "sensor.kofemashina_tekushchee_napriazhenie",
+        }
+        self.assertEqual(set(runtime.config.read_entities), coffee_entities)
+        self.assertTrue(all(runtime.config.can_read(entity) for entity in coffee_entities))
+        for entity in ("sensor.other_power", "binary_sensor.presence", "switch.other_device",
+                       "light.room", "media_player.room", "person.owner", "camera.private"):
+            with self.subTest(entity=entity):
+                self.assertFalse(runtime.config.can_read(entity))
         self.assertNotIn(READ_TOKEN, repr(runtime))
         self.assertNotIn(HA_TOKEN, repr(runtime))
+
+    def test_deployment_example_keeps_initial_exact_read_scope_and_empty_actions(self) -> None:
+        example = Path(__file__).resolve().parents[2] / "deploy" / "smart-home-mcp.settings.example.json"
+        config = GatewayConfig.model_validate_json(example.read_text(encoding="utf-8"))
+        self.assertEqual(config.read_entities, GatewayConfig().read_entities)
+        self.assertFalse(config.enable_actions)
+        self.assertEqual(config.actions, {})
 
     def test_read_patterns_remain_domain_qualified(self) -> None:
         for value in ("*", "*.coffee", "sensor.x?", "sensor.x/../../secret", "sensor.[abc]", "sensor."):
@@ -80,7 +94,8 @@ class ConfigTests(unittest.TestCase):
     def test_enabled_actions_need_explicit_allowlist_and_separate_control_secret(self) -> None:
         with self.assertRaises(ValidationError):
             GatewayConfig(enable_actions=True)
-        env = self.configuration({"enable_actions": True, "actions": {"coffee-off": action()}})
+        env = self.configuration({"enable_actions": True, "read_entities": ["switch.coffee"],
+                                  "actions": {"coffee-off": action()}})
         with self.assertRaises(ValueError):
             Runtime.from_env(env)
         runtime = Runtime.from_env({**env, "SMART_HOME_MCP_CONTROL_TOKEN": CONTROL_TOKEN})
@@ -108,6 +123,19 @@ class ConfigTests(unittest.TestCase):
                     ActionConfig(**data)
         with self.assertRaises(ValidationError):
             GatewayConfig(read_entities=["sensor.*"], actions={"coffee-off": action()})
+
+    def test_playback_expected_state_cannot_suppress_the_opposite_action(self) -> None:
+        base = {"label": "Player", "domain": "media_player", "entity_id": "media_player.room"}
+        for service, target, opposite in (("media_play", "playing", "paused"),
+                                          ("media_pause", "paused", "playing")):
+            with self.subTest(service=service):
+                # Explicit postconditions are optional; without one the action
+                # still reports dispatch, not an invented state confirmation.
+                self.assertIsNone(ActionConfig(**base, service=service).expected_state)
+                self.assertEqual(ActionConfig(**base, service=service, expected_state=target).expected_state, target)
+                for invalid in (opposite, "unavailable", "unknown"):
+                    with self.assertRaises(ValidationError):
+                        ActionConfig(**base, service=service, expected_state=invalid)
 
     def test_fixed_volume_is_bounded_and_no_extra_fields_are_allowed(self) -> None:
         base = {"label": "Volume", "domain": "media_player", "service": "volume_set", "entity_id": "media_player.room"}

@@ -38,6 +38,16 @@ jobs:
           git diff --check
       - name: Build isolated service image
         run: docker build -f deploy/Dockerfile.smart-home-mcp -t smart-home-mcp:ci .
+  windows-tunnel-launcher:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test hidden task launcher without SSH or task installation
+        run: python -m unittest discover -s tests/smart_home_mcp -p 'test_tunnel_installer.py' -v
       - name: Parse Windows installer without executing it
         shell: pwsh
         run: |

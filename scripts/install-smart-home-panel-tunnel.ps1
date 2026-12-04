@@ -18,8 +18,12 @@ if (-not (Test-Path -LiteralPath $knownHostsSource -PathType Leaf)) {
 if ((Get-Item -LiteralPath $knownHostsSource).Length -gt 65536) { throw 'known_hosts file is too large.' }
 $ssh = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'
 $keygen = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
+$scriptHost = Join-Path $env:SystemRoot 'System32\wscript.exe'
 if (-not (Test-Path -LiteralPath $ssh -PathType Leaf) -or -not (Test-Path -LiteralPath $keygen -PathType Leaf)) {
     throw 'Install the Windows OpenSSH Client optional feature before running this installer.'
+}
+if (-not (Test-Path -LiteralPath $scriptHost -PathType Leaf)) {
+    throw 'Windows Script Host is required for the console-free tunnel task.'
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $root = Join-Path $env:LOCALAPPDATA 'SmartHomeMcpTunnel'
@@ -119,6 +123,21 @@ while ($true) {
 '@
 $launcherPath = Join-Path $root 'run.ps1'
 $launcher | Set-Content -LiteralPath $launcherPath -Encoding UTF8
+# An interactive task that directly starts powershell.exe can briefly expose
+# its console before -WindowStyle Hidden is processed. WScript has no console
+# and creates the PowerShell window hidden from its first frame. SSH inherits
+# that hidden console; the wrapper waits so Task Scheduler owns the full task.
+$hiddenLauncher = @'
+Option Explicit
+Dim shell, files, command
+Set shell = CreateObject("WScript.Shell")
+Set files = CreateObject("Scripting.FileSystemObject")
+command = """" & shell.ExpandEnvironmentStrings("%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe") & """ -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File """ & files.BuildPath(files.GetParentFolderName(WScript.ScriptFullName), "run.ps1") & """"
+WScript.Quit shell.Run(command, 0, True)
+'@
+$hiddenLauncherPath = Join-Path $root 'run-hidden.vbs'
+# WScript supports UTF-16 with BOM, including a Windows profile with Cyrillic.
+$hiddenLauncher | Set-Content -LiteralPath $hiddenLauncherPath -Encoding Unicode
 # Also replace existing explicit file ACLs on an update; changing the parent
 # DACL alone would not remove a previously broad explicit private-key grant.
 foreach ($file in (Get-ChildItem -LiteralPath $root -File -Force)) {
@@ -128,8 +147,7 @@ foreach ($file in (Get-ChildItem -LiteralPath $root -File -Force)) {
     $fileAcl.SetAccessRule($fileRule)
     Set-Acl -LiteralPath $file.FullName -AclObject $fileAcl
 }
-$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$action = New-ScheduledTaskAction -Execute $powershell -Argument ('-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' + $launcherPath + '"') -WorkingDirectory $root
+$action = New-ScheduledTaskAction -Execute $scriptHost -Argument ('//B //NoLogo "' + $hiddenLauncherPath + '"') -WorkingDirectory $root
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
 $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)

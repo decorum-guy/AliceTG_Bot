@@ -93,7 +93,21 @@ class Gateway:
     async def inventory(self, query: str = "", offset: int = 0, limit: int = 100) -> dict:
         if len(query) > 100 or not 1 <= limit <= 200 or not 0 <= offset <= 100000:
             raise InputError("Invalid query, offset or limit")
-        raw = await self.ha.states()
+        patterns = self.config.read_entities
+        if all("*" not in pattern for pattern in patterns):
+            # An exact allowlist is also an upstream read boundary: do not
+            # fetch every household state merely to discard forbidden ones.
+            # Wildcard configurations explicitly opt in to bulk discovery.
+            semaphore = asyncio.Semaphore(8)
+
+            async def read_one(entity_id):
+                async with semaphore:
+                    return await self.ha.state(entity_id)
+
+            values = await asyncio.gather(*(read_one(entity) for entity in dict.fromkeys(patterns)))
+            raw = [value for value in values if value is not None]
+        else:
+            raw = await self.ha.states()
         states = []
         for item in raw:
             entity_id = item.get("entity_id", "")
@@ -160,7 +174,7 @@ class Gateway:
         return {"source": "home_assistant_recorder_statistics", "observed_at": now_iso(),
                 "start": a.isoformat(), "end": b.isoformat(), "period": period, "statistics": clean,
                 "timestamp_unit": "unix_milliseconds",
-                "value_units": "native Home Assistant statistic units; not converted to W or Wh",
+                "value_units": "units returned by Home Assistant (which may use current display units); gateway does not convert or assume W/Wh",
                 "notes": ["Aggregated values cannot establish a particular short heating cycle.",
                           "An empty list does not mean zero; the entity may not have recorder statistics."]}
 
@@ -210,13 +224,15 @@ class Gateway:
         return result
 
     async def overview(self) -> dict:
-        ha_status = "reachable"
-        try:
-            state = await self.ha.state(self.config.coffee.switch)
-            if state is None:
-                ha_status = "reachable_coffee_entity_missing"
-        except HAError:
-            ha_status = "unreachable_or_unauthorized"
+        ha_status = "not_checked_read_scope"
+        if self.config.can_read(self.config.coffee.switch):
+            ha_status = "reachable"
+            try:
+                state = await self.ha.state(self.config.coffee.switch)
+                if state is None:
+                    ha_status = "reachable_coffee_entity_missing"
+            except HAError:
+                ha_status = "unreachable_or_unauthorized"
         return {"observed_at": now_iso(), "gateway": "running", "home_assistant": ha_status,
                 "services": await probe_services(self.config.services, self.runtime.environment),
                 "hosts": [{"id": name, "label": value.label,

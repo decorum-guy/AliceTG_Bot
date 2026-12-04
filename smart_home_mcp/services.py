@@ -49,7 +49,7 @@ async def probe_service(service_id: str, config: ServiceConfig, env: Mapping[str
                         return {**result, "status": "response_too_large"}
                 try:
                     payload = json.loads(chunks, parse_constant=reject_nonfinite)
-                except (ValueError, UnicodeError):
+                except (ValueError, UnicodeError, RecursionError):
                     return {**result, "status": "invalid_response"}
                 if not isinstance(payload, dict):
                     return {**result, "status": "invalid_response"}

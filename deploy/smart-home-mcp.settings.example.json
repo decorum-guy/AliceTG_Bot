@@ -1,7 +1,9 @@
 {
   "read_entities": [
-    "sensor.*", "binary_sensor.*", "switch.*", "light.*", "fan.*", "climate.*",
-    "media_player.*", "water_heater.*", "input_number.coffee_*", "input_boolean.coffee_*"
+    "switch.kofemashina",
+    "sensor.kofemashina_potrebliaemaia_moshchnost",
+    "sensor.kofemashina_potreblenie_toka",
+    "sensor.kofemashina_tekushchee_napriazhenie"
   ],
   "coffee": {
     "switch": "switch.kofemashina",
@@ -31,13 +33,5 @@
     }
   },
   "enable_actions": false,
-  "actions": {
-    "coffee-off": {
-      "label": "Turn off the coffee machine",
-      "domain": "switch",
-      "service": "turn_off",
-      "entity_id": "switch.kofemashina",
-      "expected_state": "off"
-    }
-  }
+  "actions": {}
 }

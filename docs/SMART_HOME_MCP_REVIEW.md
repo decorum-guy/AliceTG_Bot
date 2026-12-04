@@ -14,7 +14,65 @@ The main design/runbook is [SMART_HOME_MCP.md](SMART_HOME_MCP.md).
 The restricted Linux probe and Samsung reverse-tunnel setup are documented in
 [SMART_HOME_HOST_PROBE.md](SMART_HOME_HOST_PROBE.md).
 
-## Evidence from this development environment
+## Orchestrator review and fixes — 2026-12-04
+
+The review started from PR #47 head
+`6d4de7e561c10f15234b01feca81c7714a7f6a49`. Current bot main was directly
+checked as `d6011c04a26e6ab9782e422d5f97026581397bfd`; panel main was
+`7ae580ed46d7f95076a97e9dd584a1644a6c1bf7`. No AGENTS.md exists in the bot
+tree. The control-panel owner's ASUS exclusion and read-only coffee scope
+remain applicable.
+
+Corrected issues:
+
+- The initial default and deployment example now allow only the four exact
+  coffee entity IDs, with an empty action allowlist and control disabled.
+- Exact-allowlist inventory reads only those entity IDs, with bounded
+  concurrency. It no longer retrieves every household state and filters later.
+- `home_overview` does not read the coffee switch if it is outside the allowlist;
+  it reports `not_checked_read_scope`. Configured HTTP health sources have their
+  own fixed scope and are still checked independently.
+- Opposite playback postconditions, such as `media_play` expecting `paused`,
+  are rejected; they cannot suppress the intended action as already satisfied.
+- One excessively nested health response becomes `invalid_response` for that
+  source, without aborting the other health checks.
+- The Samsung logon task uses a console-free WScript launcher instead of
+  starting a visible PowerShell console over the kiosk. A Windows CI job runs
+  the actual generated VBScript with a recording process-spawn substitute and
+  parses the PowerShell installer. It does not install a task or open SSH.
+- Statistics describe the units returned by HA, which may use current display
+  units. The gateway does not assume that arbitrary statistics are W or Wh.
+
+Source compatibility was checked against the exact Home Assistant Core
+`2026.11.2` implementations of
+[history](https://github.com/home-assistant/core/blob/2026.11.2/homeassistant/components/history/__init__.py),
+[recorder WebSocket API](https://github.com/home-assistant/core/blob/2026.11.2/homeassistant/components/recorder/websocket_api.py)
+and [statistic unit conversion](https://github.com/home-assistant/core/blob/2026.11.2/homeassistant/components/recorder/statistics.py).
+The current bot health route, its read-only timing refresh, the loopback Compose
+override and the panel readiness projection match the gateway contracts.
+These are source checks, not observations of the installed hosts.
+
+The exact locked gateway dependencies were installed in a separate Python
+3.12.16 environment. The complete local suite collected **114 tests**:
+**110 passed**, three Unix socket tests were blocked by the environment's
+`socket(AF_UNIX)` permission restriction, and the Windows-only Script Host
+test was skipped on Linux. Those checks remain enabled in their respective
+Linux/Windows CI jobs. Python compilation and Bash syntax also passed.
+The tests use local HTTP/WebSocket/MCP fixtures and controlled child processes;
+no household endpoint or SSH connection was used. Read the latest PR checks
+for the final published commit; the initial head's green CI does not certify
+the revised head.
+
+**Readiness:** the identified source defects are corrected. Production
+readiness still requires the live checks below. This cloud workspace has no
+configured Mac SSH aliases or host credentials, so installed HA/Recorder,
+Caddy, DNS, key policies, Samsung Task Scheduler, actual audio/TV paths and
+the private plugin connection were not exercised. ASUS must not be queried or
+changed; coffee verification uses states/history only. The iPhone remote,
+existing Control Center tunnel, bot image, databases and deployment helpers
+were not changed by this review.
+
+## Original implementation evidence
 
 | Check | Result and boundary |
 | --- | --- |

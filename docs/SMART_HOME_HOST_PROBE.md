@@ -125,6 +125,12 @@ VPS 127.0.0.1:18787 -> SSH connection initiated by Samsung -> Samsung 127.0.0.1:
    and removes any pre-existing broad explicit ACL from the credential files.
    A running instance of this dedicated task is stopped before its files change;
    use `-Start` to resume it after updating.
+   The task uses the built-in `wscript.exe` to start its PowerShell launcher
+   hidden from creation, so logon and network reconnection do not open a console
+   over the Samsung kiosk. The installer checks for this script host before
+   stopping an existing task or changing files. Windows Script Host must also
+   be permitted by the host's execution policy; a successful local smoke test
+   does not replace checking the task on the intended Samsung account.
 2. Copy only the generated `.pub` file to the VPS. From the repository there,
    inspect `bash scripts/install-smart-home-panel-tunnel.sh --dry-run`, then run
    `sudo bash scripts/install-smart-home-panel-tunnel.sh < samsung-key.pub`.

@@ -77,7 +77,10 @@ and `home_execute_action`. The latter requires a **different control token**.
 Actions are fixed in the server configuration: the caller chooses an action ID,
 not an HA service, URL, entity or free-form payload. Supported actions cover
 switch/light/fan on/off and basic media controls with bounded fixed volume.
-The example includes only `coffee-off`, with control disabled.
+The initial configuration has an empty action allowlist and control disabled.
+For this review and initial connection, use only coffee states/history; do not
+switch the coffee machine. ASUS is excluded from configuration changes,
+diagnostics and acceptance under the owner's current project instruction.
 
 Actions record a request ID in SQLite before dispatch. Reusing the same ID
 does not dispatch twice, including after process restart. An interrupted or
@@ -136,10 +139,15 @@ from any control token. Keep `SMART_HOME_MCP_CONTROL_TOKEN` empty and
 `enable_actions` false for initial connection. Do not copy the whole Telegram
 bot environment into this service.
 
-The configured entity patterns determine what can be read. The example covers
-common device and sensor domains; camera, lock, presence and arbitrary HA
-administration endpoints are not exposed. Use exact entity IDs for a narrower
-deployment. Additional health services are configured with a stable ID,
+The defaults and example expose only the four exact coffee entities listed
+above. Exact allowlists also limit inventory requests upstream: the gateway
+does not fetch all household states to discover these four entities. An
+explicit wildcard enables bulk discovery before filtering and therefore
+requires a separate scope review. Add further exact IDs only after verifying
+their purpose; do not add ASUS entities or routes to this initial connection.
+If the coffee switch is outside the configured read scope, `home_overview`
+reports HA as `not_checked_read_scope` without reading that switch. Additional
+health services are configured with a stable ID,
 `SMART_HOME_…` URL variable and explicit field projection. Optional upstream
 credentials are separate variables and are never forwarded from the incoming
 ChatGPT Authorization header.
