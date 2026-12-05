@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "artem-smart-home",
+  "version": "0.1.2",
+  "description": "Private access to configured Home Assistant, coffee-machine measurements, Samsung panel health and host diagnostics.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Артём — умный дом",
+        "shortDescription": "Умный дом и кофемашина",
+        "longDescription": "Состояния и история Home Assistant, измерения кофемашины, доступность панели Samsung и диагностика настроенных серверов. Доступные данные и действия определяются конфигурацией сервера и подключёнными учётными данными.",
+        "category": "Productivity",
+        "capabilities": []
+      }
+    }
+  }
+}
