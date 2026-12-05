@@ -13,7 +13,7 @@ from cryptography.fernet import Fernet
 from fastmcp.server.auth.auth import AccessToken
 from starlette.testclient import TestClient
 
-from smart_home_mcp.cloud_auth import CLOUD_PATH, READ_SCOPE, RESOURCE_METADATA_PATH, load_cloud_oauth
+from smart_home_mcp.cloud_auth import CLOUD_PATH, READ_SCOPE, RESOURCE_METADATA_PATH, UPDATE_SCOPE, load_cloud_oauth
 from smart_home_mcp.config import GatewayConfig, Runtime
 from smart_home_mcp.server import create_app
 
@@ -56,17 +56,17 @@ class CloudAuthTests(unittest.TestCase):
     def client(self):
         return TestClient(self.app(), base_url=ORIGIN, follow_redirects=False)
 
-    def auth_code(self, client):
+    def auth_code(self, client, scopes=READ_SCOPE):
         reg = client.post("/register", json={
             "redirect_uris": [CALLBACK], "client_name": "ChatGPT fixture",
             "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
-            "token_endpoint_auth_method": "none", "scope": READ_SCOPE,
+            "token_endpoint_auth_method": "none", "scope": scopes,
         })
         self.assertEqual(reg.status_code, 201, reg.text)
         client_id = reg.json()["client_id"]
         parameters = {
             "client_id": client_id, "redirect_uri": CALLBACK, "response_type": "code",
-            "scope": READ_SCOPE, "state": "flow-state", "resource": MCP_URL,
+            "scope": scopes, "state": "flow-state", "resource": MCP_URL,
             "code_challenge": CHALLENGE, "code_challenge_method": "S256",
         }
         other_resource = client.get("/authorize", params=dict(parameters, resource=ORIGIN + "/other"))
@@ -148,6 +148,39 @@ class CloudAuthTests(unittest.TestCase):
             for item in self.runtime.state_dir.rglob("*"):
                 if item.is_file():
                     self.assertNotIn(UPSTREAM.encode(), item.read_bytes())
+
+    def test_samsung_install_uses_separately_consented_scope(self):
+        self.settings["SMART_HOME_SAMSUNG_UPDATE_TOKEN_FILE"] = "/fixture-path"
+        github_identity = AccessToken(token=UPSTREAM, client_id="123", scopes=[READ_SCOPE], claims={"sub": "123"})
+        updater = AsyncMock()
+        updater.request.return_value = {"status": "accepted"}
+        with patch("smart_home_mcp.server.SamsungUpdater.from_runtime", return_value=updater), patch(
+            "smart_home_mcp.cloud_auth.GitHubTokenVerifier.verify_token", AsyncMock(return_value=github_identity)
+        ), self.client() as client:
+            tools = ["samsung_update_release", "samsung_update_request", "samsung_update_receipt"]
+            arguments = {"revision": "a" * 40, "request_id": "samsung-" + "a" * 40}
+            call = {"name": tools[1], "arguments": arguments}
+            read = client.post("/token", data=self.auth_code(client)).json()["access_token"]
+            read_tools = self.call(client, read, "tools/list").json()["result"]["tools"]
+            self.assertTrue(all(tool["name"] not in tools for tool in read_tools))
+            self.assertTrue(self.call(client, read, "tools/call", call).json()["result"]["isError"])
+            updater.request.assert_not_awaited()
+
+            consented = client.post("/token", data=self.auth_code(client, f"{READ_SCOPE} {UPDATE_SCOPE}"))
+            self.assertEqual(consented.status_code, 200, consented.text)
+            write = consented.json()["access_token"]
+            update_tools = [
+                tool for tool in self.call(client, write, "tools/list").json()["result"]["tools"]
+                if tool["name"] in tools
+            ]
+            self.assertEqual(len(update_tools), 3)
+            for tool in update_tools:
+                self.assertEqual(tool["_meta"]["securitySchemes"], [
+                    {"type": "oauth2", "scopes": [READ_SCOPE, UPDATE_SCOPE]},
+                ])
+            installed = self.call(client, write, "tools/call", call).json()["result"]
+            self.assertEqual(installed["structuredContent"], {"status": "accepted"})
+            updater.request.assert_awaited_once_with(arguments["revision"], arguments["request_id"])
 
     def test_incomplete_configuration_fails_closed(self):
         self.settings.pop("SMART_HOME_OAUTH_GITHUB_OWNER_ID")

@@ -300,3 +300,18 @@ python scripts/build-smart-home-private-archive.py --variant cloud-example --out
 
 The example URL is reserved for documentation. Enter the actual MCP URL in the
 private connection form. Keep it and all credentials outside the ZIP.
+
+### Proposed Samsung update grant
+
+The update tools are disabled by default. After review, a dedicated VPS service
+credential can connect them to the matching panel receipt API over the existing
+Samsung loopback tunnel. The OAuth client must explicitly request
+`samsung:install` in addition to `read:user`. The client defaults to read-only,
+including when the additional scope is advertised.
+
+The release tool returns the fixed Samsung main SHA and a stable request ID.
+Request installation after an explicit user instruction. If the response is
+lost or the connection is unavailable, read the receipt with the same ID. The
+scheduled worker applies its ordinary exact-main, green-CI and lease checks.
+An installed receipt requires the canonical updater's exact served SHA and
+readiness check. The grant has no generic Home Assistant action.
