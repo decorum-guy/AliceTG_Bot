@@ -21,6 +21,19 @@ READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
 
 
+class SmartHomeMCP(FastMCP):
+    async def list_tools(self):
+        tools = await super().list_tools()
+        if principal.get() == "cloud":
+            from .cloud_auth import READ_SCOPE
+
+            for tool in tools:
+                tool.meta = {**(tool.meta or {}), "securitySchemes": [
+                    {"type": "oauth2", "scopes": [READ_SCOPE]},
+                ]}
+        return tools
+
+
 async def checked(awaitable):
     try:
         return await awaitable
@@ -36,8 +49,11 @@ async def checked(awaitable):
 
 
 def create_app(runtime: Runtime, *, gateway: Gateway | None = None):
+    from .cloud_auth import CLOUD_PATH, load_cloud_oauth
+
+    cloud = load_cloud_oauth(runtime)
     gateway = gateway or Gateway(runtime)
-    mcp = FastMCP(
+    mcp = SmartHomeMCP(
         "Artem Smart Home", stateless_http=True, json_response=True,
         max_request_body_size=65536, log_level="WARNING",
         instructions=(
@@ -51,7 +67,8 @@ def create_app(runtime: Runtime, *, gateway: Gateway | None = None):
         ),
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
-            allowed_hosts=runtime.transport_hosts(), allowed_origins=runtime.transport_origins(),
+            allowed_hosts=runtime.transport_hosts(),
+            allowed_origins=runtime.transport_origins() + (["https://chatgpt.com"] if cloud is not None else []),
         ),
     )
 
@@ -130,6 +147,11 @@ def create_app(runtime: Runtime, *, gateway: Gateway | None = None):
             await gateway.close()
 
     app.router.lifespan_context = lifespan
-    app.add_middleware(BearerBoundary, read_token=runtime.read_token,
-                       control_token=runtime.control_token if runtime.config.enable_actions else "")
+    oauth_routes = cloud.get_routes(CLOUD_PATH) if cloud is not None else []
+    app.routes.extend(oauth_routes)
+    app.add_middleware(
+        BearerBoundary, read_token=runtime.read_token,
+        control_token=runtime.control_token if runtime.config.enable_actions else "",
+        cloud=cloud, cloud_path=CLOUD_PATH, oauth_paths=[route.path for route in oauth_routes],
+    )
     return app

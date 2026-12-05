@@ -7,7 +7,25 @@
             header_up -Cookie
         }
     }
+    # Enable this exact path list only when the owner OAuth client is configured.
+    # The consent flow needs cookies. Keep authorization codes out of access logs.
+    # import smart-home-oauth-routes
     handle {
         respond 404
+    }
+}
+
+
+(smart-home-oauth-routes) {
+    @cloud_mcp path /cloud/mcp
+    handle @cloud_mcp {
+        reverse_proxy unix//run/smart-home-mcp/server.sock {
+            header_up -Cookie
+        }
+    }
+    @smart_home_oauth path /.well-known/oauth-authorization-server /.well-known/oauth-protected-resource/cloud/mcp /authorize /token /register /revoke /consent /auth/callback
+    log_skip @smart_home_oauth
+    handle @smart_home_oauth {
+        reverse_proxy unix//run/smart-home-mcp/server.sock
     }
 }
