@@ -255,3 +255,63 @@ deployment from this branch or from the new CI workflow.
 - [Official MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
 - [OpenAI MCP server guide](https://developers.openai.com/plugins/build/mcp-server)
 - [OpenAI private plugin packages / fixed bearer tokens](https://developers.openai.com/plugins/build/plugins#fixed-bearer-tokens-and-api-keys)
+
+## Cloud ChatGPT OAuth
+
+The cloud connection uses streamable HTTP on the existing MCP origin at
+`/cloud/mcp`. FastMCP implements OAuth discovery, dynamic client registration,
+consent, and S256 PKCE. GitHub authenticates the owner using a dedicated OAuth App
+with the `read:user` scope. The service checks the owner's numeric GitHub account
+ID. It signs tokens for the cloud endpoint and encrypts stored grants.
+
+1. In GitHub Developer settings, register a dedicated OAuth App. Set its
+   authorization callback to `/auth/callback` on the existing MCP origin.
+   Copy its client ID and client secret into the protected VPS runtime
+   configuration using the names in `deploy/smart-home-mcp.env.example`.
+2. Fill in the owner's numeric GitHub account ID, separate random signing and
+   Fernet keys, and leave gateway actions disabled. Back up the current
+   gateway image and configuration before starting the candidate.
+3. Validate the existing Caddy configuration with the exact OAuth routes added
+   to the MCP site. Reload Caddy for that routing change. Verify the legacy MCP,
+   protected-resource and authorization-server metadata, and the iPhone route.
+4. In ChatGPT, configure a private remote MCP connection using the live URL
+   directly and select OAuth with dynamic client registration. The documented
+   callback-ID and stable ChatGPT callback URLs are allowed. The owner approves
+   the connection and signs in to GitHub. From the web client, ask for the
+   coffee outlet's current state and confirm a tool result in the conversation.
+   Keep SDK calls and a visible model response as distinct evidence.
+
+The runtime and signed grants are on VPS. Mac can be offline for a cloud
+connection. To roll back, remove the OAuth route import, restore the previous
+gateway runtime image/configuration, and leave the existing `/mcp` route in
+place. Revoke the dedicated GitHub grant if it is retired.
+
+To reproduce the installed desktop archive from its tracked 0.1.2 files:
+
+```bash
+python scripts/build-smart-home-private-archive.py --variant mac-0.1.2 --output artem-smart-home-mac-0.1.2.zip
+```
+
+The same helper can build an address-free 0.1.3 manifest example:
+
+```bash
+python scripts/build-smart-home-private-archive.py --variant cloud-example --output artem-smart-home-cloud-0.1.3.example.zip
+```
+
+The example URL is reserved for documentation. Enter the actual MCP URL in the
+private connection form. Keep it and all credentials outside the ZIP.
+
+### Proposed Samsung update grant
+
+The update tools are disabled by default. After review, a dedicated VPS service
+credential can connect them to the matching panel receipt API over the existing
+Samsung loopback tunnel. The OAuth client must explicitly request
+`samsung:install` in addition to `read:user`. The client defaults to read-only,
+including when the additional scope is advertised.
+
+The release tool returns the fixed Samsung main SHA and a stable request ID.
+Request installation after an explicit user instruction. If the response is
+lost or the connection is unavailable, read the receipt with the same ID. The
+scheduled worker applies its ordinary exact-main, green-CI and lease checks.
+An installed receipt requires the canonical updater's exact served SHA and
+readiness check. The grant has no generic Home Assistant action.

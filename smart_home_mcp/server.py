@@ -15,10 +15,30 @@ from .auth import BearerBoundary, principal
 from .config import Runtime
 from .gateway import Gateway, InputError
 from .ha import HAError
+from .samsung_updates import SamsungUpdater
 
 LOGGER = logging.getLogger(__name__)
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+
+
+class SmartHomeMCP(FastMCP):
+    async def list_tools(self):
+        from .cloud_auth import READ_SCOPE, UPDATE_SCOPE
+
+        identity = principal.get()
+        result = []
+        for tool in await super().list_tools():
+            update_tool = tool.name.startswith("samsung_update_")
+            if update_tool and identity != "samsung_update":
+                continue
+            if identity in {"cloud", "samsung_update"}:
+                scopes = [READ_SCOPE, UPDATE_SCOPE] if update_tool else [READ_SCOPE]
+                tool.meta = {**(tool.meta or {}), "securitySchemes": [
+                    {"type": "oauth2", "scopes": scopes},
+                ]}
+            result.append(tool)
+        return result
 
 
 async def checked(awaitable):
@@ -36,8 +56,15 @@ async def checked(awaitable):
 
 
 def create_app(runtime: Runtime, *, gateway: Gateway | None = None):
+    from .cloud_auth import CLOUD_PATH, load_cloud_oauth
+
+    enable_update = bool(runtime.environment.get("SMART_HOME_SAMSUNG_UPDATE_TOKEN_FILE"))
+    cloud = load_cloud_oauth(runtime, enable_update=enable_update)
+    if enable_update and cloud is None:
+        raise ValueError("Samsung update requires dedicated owner OAuth scope")
+    updater = SamsungUpdater.from_runtime(runtime)
     gateway = gateway or Gateway(runtime)
-    mcp = FastMCP(
+    mcp = SmartHomeMCP(
         "Artem Smart Home", stateless_http=True, json_response=True,
         max_request_body_size=65536, log_level="WARNING",
         instructions=(
@@ -51,7 +78,8 @@ def create_app(runtime: Runtime, *, gateway: Gateway | None = None):
         ),
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
-            allowed_hosts=runtime.transport_hosts(), allowed_origins=runtime.transport_origins(),
+            allowed_hosts=runtime.transport_hosts(),
+            allowed_origins=runtime.transport_origins() + (["https://chatgpt.com"] if cloud is not None else []),
         ),
     )
 
@@ -114,6 +142,29 @@ def create_app(runtime: Runtime, *, gateway: Gateway | None = None):
                 raise ToolError("Unknown or disabled action")
             return await checked(gateway.ledger.execute(action_id, action, request_id, gateway.ha))
 
+    if updater is not None:
+        def require_install_scope():
+            if principal.get() != "samsung_update":
+                raise ToolError("A separate Samsung installation grant is required")
+
+        @mcp.tool(annotations=READ)
+        async def samsung_update_release() -> dict[str, Any]:
+            """Read the fixed Samsung main release and its stable update request ID."""
+            require_install_scope()
+            return await checked(updater.release())
+
+        @mcp.tool(annotations=WRITE)
+        async def samsung_update_request(revision: str, request_id: str) -> dict[str, Any]:
+            """Request a Samsung install only after an explicit user request. Use the exact release and request ID from samsung_update_release. If a response is missing, read samsung_update_receipt with the same ID."""
+            require_install_scope()
+            return await checked(updater.request(revision, request_id))
+
+        @mcp.tool(annotations=READ)
+        async def samsung_update_receipt(request_id: str) -> dict[str, Any]:
+            """Read the saved result of one Samsung update. Unknown outcomes require another receipt read."""
+            require_install_scope()
+            return await checked(updater.receipt(request_id))
+
     @mcp.custom_route("/health/live", methods=["GET"])
     async def health_live(request):
         return JSONResponse({"status": "live", "service": "smart-home-mcp"}, headers={"Cache-Control": "no-store"})
@@ -127,9 +178,16 @@ def create_app(runtime: Runtime, *, gateway: Gateway | None = None):
             async with original_lifespan(app):
                 yield
         finally:
+            if updater is not None:
+                await updater.close()
             await gateway.close()
 
     app.router.lifespan_context = lifespan
-    app.add_middleware(BearerBoundary, read_token=runtime.read_token,
-                       control_token=runtime.control_token if runtime.config.enable_actions else "")
+    oauth_routes = cloud.get_routes(CLOUD_PATH) if cloud is not None else []
+    app.routes.extend(oauth_routes)
+    app.add_middleware(
+        BearerBoundary, read_token=runtime.read_token,
+        control_token=runtime.control_token if runtime.config.enable_actions else "",
+        cloud=cloud, cloud_path=CLOUD_PATH, oauth_paths=[route.path for route in oauth_routes],
+    )
     return app
