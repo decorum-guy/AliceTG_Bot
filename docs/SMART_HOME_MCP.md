@@ -8,12 +8,12 @@ use case is comparing the coffee machine's normal electrical warm-up with a
 period in which no steam was observed. It does not infer a failed heating
 element from a timer or automatically switch on an appliance for testing.
 
-The implementation belongs to branch `codex/smart-home-mcp-plugin`, originally
-based on AliceTG_Bot main `d6011c0`. It does not change the Telegram process,
-existing device workflows, databases or existing deployment helper. Installing
-the new service is a separate operation after review. No production service,
-SSH account, DNS record, Caddy route or ChatGPT plugin was installed while
-developing this branch. See [validation and handoff](SMART_HOME_MCP_REVIEW.md).
+The gateway is deployed as a separate read-only service. Web ChatGPT uses
+[GitHub OAuth and the remote endpoint](#cloud-chatgpt-oauth). The owner signed in,
+and a model in ordinary Chat with Extra High read the coffee outlet through
+`home_get_states` on 5 December 2026. The [desktop compatibility route](#4-verify-the-legacy-local-route)
+still serves the installed Mac plug-in. Telegram Bot, iCloud, and Home Assistant
+have their own runtimes. See the [original validation](SMART_HOME_MCP_REVIEW.md).
 
 ## Confirmed integration contracts
 
@@ -37,7 +37,8 @@ The gateway runs in its own Docker Compose project on the Linux `ha-vps` host.
 It uses host networking to reach existing loopback listeners, and serves MCP
 only through a Unix socket in production. The existing Caddy container gets
 read-only access to that socket through a dedicated named volume and publishes
-one owner-controlled HTTPS hostname, with only `/mcp` routed to the gateway.
+one owner-controlled HTTPS hostname. It routes the exact legacy `/mcp` endpoint,
+the exact OAuth-protected `/cloud/mcp` endpoint and the named OAuth routes.
 The HA and bot internal routes are not added to Caddy.
 
 Samsung makes an outbound reverse tunnel to `ha-vps`, producing this private
@@ -133,10 +134,11 @@ Use the reviewed checkout. Keep private files outside Git, normally in
 - `deploy/smart-home-mcp.settings.example.json` → `settings.json`;
 - `deploy/smart-home-mcp.env.example` → `runtime.env`.
 
-Set a new random `SMART_HOME_MCP_TOKEN` of at least 32 characters and a dedicated
-HA user token in `SMART_HOME_HA_TOKEN`. These must differ from each other and
-from any control token. Keep `SMART_HOME_MCP_CONTROL_TOKEN` empty and
-`enable_actions` false for initial connection. Do not copy the whole Telegram
+For a new gateway set a random `SMART_HOME_MCP_TOKEN` of at least 32 characters
+for the desktop compatibility route and a dedicated HA user token in
+`SMART_HOME_HA_TOKEN`. These must differ from each other and from any control
+token. Keep `SMART_HOME_MCP_CONTROL_TOKEN` empty and `enable_actions` false
+for the read-only deployment. Do not copy the whole Telegram
 bot environment into this service.
 
 The defaults and example expose only the four exact coffee entities listed
@@ -202,45 +204,38 @@ Caddy's environment to the actual DNS name. Set the matching
 `SMART_HOME_MCP_PUBLIC_URL=https://<actual-dns-name>/mcp` for the gateway and
 recreate only the gateway after changing its environment.
 
-Validate Caddy's full resulting configuration before reload/recreation. Ensure
-the DNS record and certificate work from outside the home network. Only `/mcp`
-is routed; every MCP request, including discovery, needs a valid bearer token.
-Never route all of HA, the panel or `/internal/*` through this vhost.
+Validate Caddy's full resulting configuration before reload or recreation.
+Keep the legacy `/mcp` endpoint and add only the exact paths listed in the OAuth
+snippet for `/cloud/mcp`. The latter advertises OAuth discovery. MCP requests
+still require a valid resource access token. Keep HA, Panel Agent and internal
+routes private.
 
-### 4. Verify and build the private plugin
+### 4. Verify the legacy local route
 
-Use the gateway Python environment. Supply the read token in the environment
-without putting it in the command line, then run:
+Mac plug-in 0.1.2 starts a local bridge and loads the gateway read token from
+its protected local connection file. The bridge sends the token in the
+Authorization header to `/mcp`. Use the legacy verification script for an
+SDK smoke check against this endpoint when troubleshooting the Mac connection.
 
 ```bash
 python scripts/build-smart-home-plugin.py \
-  --url 'https://<actual-dns-name>/mcp' \
-  --output /private/path/artem-smart-home.zip
+  --url 'https://smart-home.example.invalid/mcp' \
+  --output /private/path/artem-smart-home-legacy.zip
 ```
 
-The builder checks TLS, MCP initialization, the eight read-only tools and an
-actual `home_overview` call before writing the archive. It never calls a device
-action. Review `home_overview` to verify each desired source is connected: a
-working gateway may correctly report an unconfigured/offline source.
-
-The archive uses the native private-plugin format with API-key/bearer
-authentication. The endpoint is included; the token is not. Supply that key in
-the host's connection setup. Uploading an archive does not deploy the service
-or prove a successful ChatGPT connection. Perform an actual read of the coffee
-power entity from the installed plugin before declaring end-to-end success.
-
-The standard developer-mode custom-connector OAuth UI and the public submission
-portal are different flows; this branch does not implement an OAuth identity
-provider. See [package notes](../plugins/artem-smart-home/README.md).
+Replace the example URL locally and supply `SMART_HOME_MCP_TOKEN` through the
+local secret environment. The script verifies TLS, discovers eight read-only
+tools, calls `home_overview`, and generates a legacy API-key manifest without
+the token. This archive documents the older direct bearer packaging. For a
+new web ChatGPT connection, use the [OAuth setup](#cloud-chatgpt-oauth).
 
 ## Rollback and maintenance
 
 To stop the new gateway, use `docker compose` with this standalone project and
 `stop smart-home-mcp`. Remove only its dedicated Caddy vhost if appropriate.
 Do not delete the state volume during a routine update or rollback: it keeps
-action idempotency records. Removing that volume loses duplicate protection
-for old request IDs. Read-only operation itself does not need a local history
-database; HA remains the source of truth.
+OAuth grants and action idempotency records. HA remains the source of
+household history.
 
 Revoke the dedicated MCP token to disconnect clients, and revoke only the new
 probe/tunnel keys if removing those components. The existing control-panel
@@ -259,7 +254,8 @@ deployment from this branch or from the new CI workflow.
 ## Cloud ChatGPT OAuth
 
 The cloud connection uses streamable HTTP on the existing MCP origin at
-`/cloud/mcp`. FastMCP implements OAuth discovery, dynamic client registration,
+`/cloud/mcp`. In web ChatGPT the owner signs in through GitHub. No fixed key
+is entered in ChatGPT. FastMCP implements OAuth discovery, dynamic client registration,
 consent, and S256 PKCE. GitHub authenticates the owner using a dedicated OAuth App
 with the `read:user` scope. The service checks the owner's numeric GitHub account
 ID. It signs tokens for the cloud endpoint and encrypts stored grants.
