@@ -311,3 +311,11 @@ lost or the connection is unavailable, read the receipt with the same ID. The
 scheduled worker applies its ordinary exact-main, green-CI and lease checks.
 An installed receipt requires the canonical updater's exact served SHA and
 readiness check. The grant has no generic Home Assistant action.
+
+
+For paired testing, use the gateway test environment with the panel FastAPI
+requirements available. Point `PANEL_RECEIPTS_TEST_REPO` at the matching panel
+checkout and add `apps/panel-agent/src` from that checkout to `PYTHONPATH`.
+Then run `python -m unittest discover -s tests/smart_home_mcp -p test_cloud_auth.py`.
+The lost-response regression goes through the MCP server, updater client, panel
+router and SQLite worker with simulated CI evidence and installer outcomes.

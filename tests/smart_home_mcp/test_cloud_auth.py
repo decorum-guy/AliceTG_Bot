@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import hashlib
+import importlib.util
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -11,10 +14,12 @@ from urllib.parse import parse_qs, urlsplit
 
 from cryptography.fernet import Fernet
 from fastmcp.server.auth.auth import AccessToken
+import httpx
 from starlette.testclient import TestClient
 
 from smart_home_mcp.cloud_auth import CLOUD_PATH, READ_SCOPE, RESOURCE_METADATA_PATH, UPDATE_SCOPE, load_cloud_oauth
 from smart_home_mcp.config import GatewayConfig, Runtime
+from smart_home_mcp.samsung_updates import API_PATH, SamsungUpdater
 from smart_home_mcp.server import create_app
 
 ORIGIN = "https://home.example.test"
@@ -186,3 +191,96 @@ class CloudAuthTests(unittest.TestCase):
         self.settings.pop("SMART_HOME_OAUTH_GITHUB_OWNER_ID")
         with self.assertRaises(ValueError):
             load_cloud_oauth(self.runtime)
+
+    @contextmanager
+    def samsung_terminal_upstream(self, attempt_status, result, token):
+        source = os.environ.get("PANEL_RECEIPTS_TEST_REPO")
+        if not source:
+            yield lambda request: httpx.Response(200, json=result)
+            return
+
+        # Optional paired-repository run through the production router and
+        # worker with fixture CI evidence and a simulated installer.
+        from fastapi import FastAPI
+        from panel_agent.samsung_update_requests import build_samsung_update_router
+
+        module = Path(source) / "scripts" / "auto-deploy" / "auto_deploy.py"
+        spec = importlib.util.spec_from_file_location("panel_worker", module)
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        revision = result["revision"]
+        calls = []
+
+        class GitHub:
+            def main(self, _target):
+                return revision
+
+            def green(self, _target, _revision):
+                return []
+
+        def adapter(_target, sha, _state_root):
+            calls.append(sha)
+            return {"status": attempt_status, "revision": "b" * 40}
+
+        state = worker.State(self.runtime.state_dir / attempt_status)
+        config = {"targets": [{"id": "panel", "enabled": True}]}
+        worker.reconcile(config, state, GitHub(), adapter)
+        self.assertEqual(state.attempt("panel", revision), attempt_status)
+        app = FastAPI()
+        app.include_router(build_samsung_update_router(state.path, token))
+        with TestClient(app) as panel:
+            def send(request):
+                response = panel.request(
+                    request.method, request.url.path, content=request.content,
+                    headers={"Authorization": request.headers["Authorization"], "Content-Type": "application/json"},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                return httpx.Response(response.status_code, json=response.json())
+
+            yield send
+        worker.reconcile(config, worker.State(state.directory), GitHub(), adapter)
+        self.assertEqual(calls, [revision])
+
+    def test_samsung_mcp_delivers_terminal_receipt_when_post_response_is_lost(self):
+        self.settings["SMART_HOME_SAMSUNG_UPDATE_TOKEN_FILE"] = "/fixture-path"
+        owner = AccessToken(token=UPSTREAM, client_id="123", scopes=[READ_SCOPE], claims={"sub": "123"})
+        revision = "a" * 40
+        request_id = "samsung-" + revision
+        upstream_token = "test-dedicated-updater-token-" + "x" * 40
+        cases = {"rolled_back": "rollback", "failed_healthy": "rejected"}
+        for attempt_status, status in cases.items():
+            with self.subTest(attempt=attempt_status):
+                result = {"requestId": request_id, "revision": revision, "status": status,
+                          "reason": "deployment_not_completed"}
+                requests = []
+                with self.samsung_terminal_upstream(attempt_status, result, upstream_token) as send:
+                    def lose_post_response(request):
+                        requests.append((request.method, request.url.path))
+                        self.assertEqual(request.headers["Authorization"], "Bearer " + upstream_token)
+                        response = send(request)
+                        if request.method == "POST":
+                            raise httpx.ReadTimeout("response lost after commit", request=request)
+                        return response
+
+                    updater = SamsungUpdater("http://127.0.0.1:18787", upstream_token,
+                                             transport=httpx.MockTransport(lose_post_response))
+                    with patch("smart_home_mcp.server.SamsungUpdater.from_runtime", return_value=updater), patch(
+                        "smart_home_mcp.cloud_auth.GitHubTokenVerifier.verify_token", AsyncMock(return_value=owner)
+                    ), self.client() as client:
+                        consented = client.post("/token", data=self.auth_code(client, f"{READ_SCOPE} {UPDATE_SCOPE}"))
+                        self.assertEqual(consented.status_code, 200, consented.text)
+                        token = consented.json()["access_token"]
+                        response = self.call(client, token, "tools/call", {
+                            "name": "samsung_update_request",
+                            "arguments": {"revision": revision, "request_id": request_id},
+                        }).json()["result"]
+                        self.assertEqual(response["structuredContent"], result)
+                        read = self.call(client, token, "tools/call", {
+                            "name": "samsung_update_receipt", "arguments": {"request_id": request_id},
+                        }).json()["result"]
+                        self.assertEqual(read["structuredContent"], result)
+                self.assertEqual(requests, [
+                    ("POST", API_PATH + "/requests"),
+                    ("GET", API_PATH + "/requests/" + request_id),
+                    ("GET", API_PATH + "/requests/" + request_id),
+                ])

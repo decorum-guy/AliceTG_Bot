@@ -14,7 +14,7 @@ REQUEST_ID = re.compile(r"samsung-[0-9a-f]{40}")
 RECEIPT_STATES = {"accepted", "running", "installed", "rollback", "rejected", "unknown"}
 REASONS = {"no_receipt", "main_changed", "ci_missing", "ci_not_green", "ci_jobs_not_green",
            "ci_changed_during_check", "deployment_not_completed", "operator_recovery_required",
-           "host_temporarily_busy_or_stopped"}
+           "host_temporarily_busy_or_stopped", "revision_already_attempted", "update_disabled"}
 
 
 class SamsungUpdater:
