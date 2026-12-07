@@ -22,7 +22,7 @@ class BearerBoundary:
         if len(self.read_token) < 32:
             raise ValueError("Gateway authentication must be configured")
         self.per_minute = per_minute
-        self.requests = {"read": deque(), "control": deque(), "cloud": deque()}
+        self.requests = {"read": deque(), "control": deque(), "cloud": deque(), "samsung_update": deque()}
         self.cloud = cloud
         self.cloud_path = cloud_path
         self.oauth_paths = frozenset(oauth_paths)
@@ -47,8 +47,8 @@ class BearerBoundary:
                 candidate = value
         identity = "none"
         if cloud_request:
-            if candidate and await self.cloud.permits_read(candidate):
-                identity = "cloud"
+            if candidate:
+                identity = await self.cloud.identity(candidate)
         elif candidate and hmac.compare_digest(candidate, self.read_token):
             identity = "read"
         elif candidate and self.control_token and hmac.compare_digest(candidate, self.control_token):
